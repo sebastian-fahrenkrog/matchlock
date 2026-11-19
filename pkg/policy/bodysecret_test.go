@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf16"
 
 	"github.com/jingkaihe/matchlock/pkg/api"
 	"github.com/stretchr/testify/assert"
@@ -152,14 +153,55 @@ func TestEngine_OnRequest_ForcesIdentityAndStripsWSExtensions(t *testing.T) {
 	assert.Empty(t, out.Header.Get("Sec-WebSocket-Extensions"))
 }
 
-func TestEngine_OnRequest_BinaryBodyUntouched(t *testing.T) {
+// A placeholder in a binary body to a matching target is failed closed: the
+// content type cannot be re-encoded, so letting the placeholder ride out would
+// silently break the login. (Before fail-closed this body passed through.)
+func TestEngine_OnRequest_BinaryBodyOnTargetRejected(t *testing.T) {
 	e, ph := bodySecretEngine(t, "pw", "POST /auth")
 	body := "binary " + ph + " payload"
 	req := bodyReq("POST", "/auth/", "application/octet-stream", body)
+	_, err := e.OnRequest(req, "app.guestoo.de")
+	require.ErrorIs(t, err, api.ErrBodyReplace)
+}
+
+// text/plain with the placeholder on a matching target is failed closed.
+func TestEngine_OnRequest_TextPlainOnTargetRejected(t *testing.T) {
+	e, ph := bodySecretEngine(t, "pw", "POST /auth")
+	req := bodyReq("POST", "/auth/", "text/plain", "password is "+ph)
+	_, err := e.OnRequest(req, "app.guestoo.de")
+	require.ErrorIs(t, err, api.ErrBodyReplace)
+}
+
+// A missing Content-Type with the placeholder on a matching target is failed
+// closed (we cannot tell how to encode it, so we refuse).
+func TestEngine_OnRequest_MissingContentTypeOnTargetRejected(t *testing.T) {
+	e, ph := bodySecretEngine(t, "pw", "POST /auth")
+	req := bodyReq("POST", "/auth/", "", "password="+ph)
+	_, err := e.OnRequest(req, "app.guestoo.de")
+	require.ErrorIs(t, err, api.ErrBodyReplace)
+}
+
+// multipart/form-data is not substituted into (rewriting field values and the
+// boundary for the rare file-upload login is not worth the risk); a placeholder
+// in one is failed closed.
+func TestEngine_OnRequest_MultipartOnTargetRejected(t *testing.T) {
+	e, ph := bodySecretEngine(t, "pw", "POST /auth")
+	body := "--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n" + ph + "\r\n--b--\r\n"
+	req := bodyReq("POST", "/auth/", "multipart/form-data; boundary=b", body)
+	_, err := e.OnRequest(req, "app.guestoo.de")
+	require.ErrorIs(t, err, api.ErrBodyReplace)
+}
+
+// A non-form/json body to a body-secret host that does NOT carry the placeholder
+// passes through untouched: fail-closed only fires on an actual placeholder.
+func TestEngine_OnRequest_TextPlainWithoutPlaceholderPasses(t *testing.T) {
+	e, _ := bodySecretEngine(t, "pw", "POST /auth")
+	body := "just some plain text, no secret here"
+	req := bodyReq("POST", "/auth/", "text/plain", body)
 	out, err := e.OnRequest(req, "app.guestoo.de")
 	require.NoError(t, err)
 	got, _ := io.ReadAll(out.Body)
-	assert.Equal(t, body, string(got), "non-form/json body must pass through unchanged")
+	assert.Equal(t, body, string(got), "a non-secret body must pass through unchanged")
 }
 
 func TestEngine_OnResponse_MasksAllReflectedForms(t *testing.T) {
@@ -254,6 +296,216 @@ func TestEngine_ResponseStreamMasker_WebSocketDirection(t *testing.T) {
 	assert.Contains(t, string(got), ph)
 
 	assert.Nil(t, e.ResponseStreamMasker("other.com"), "no masker for a non-body-secret host")
+}
+
+// pythonJSONString escapes s the way Python's json.dumps / Flask's jsonify does
+// by default: quotes/backslashes/control characters escaped, NO HTML escaping,
+// and every non-ASCII rune as a lower-case \uXXXX (ensure_ascii). It is written
+// independently of the production escapers so the double-escape test is not
+// tautological -- it reproduces what httpbin actually puts on the wire.
+func pythonJSONString(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch r {
+		case '"':
+			b.WriteString(`\"`)
+		case '\\':
+			b.WriteString(`\\`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\f':
+			b.WriteString(`\f`)
+		default:
+			switch {
+			case r < 0x20:
+				b.WriteString("\\u")
+				b.WriteString(strings.ToLower(strconv.FormatInt(int64(r)+0x10000, 16)[1:]))
+			case r < 0x80:
+				b.WriteRune(r)
+			case r > 0xFFFF:
+				r1, r2 := utf16.EncodeRune(r)
+				b.WriteString("\\u" + strings.ToLower(strconv.FormatInt(int64(r1)+0x10000, 16)[1:]))
+				b.WriteString("\\u" + strings.ToLower(strconv.FormatInt(int64(r2)+0x10000, 16)[1:]))
+			default:
+				b.WriteString("\\u")
+				b.WriteString(strings.ToLower(strconv.FormatInt(int64(r)+0x10000, 16)[1:]))
+			}
+		}
+	}
+	return b.String()
+}
+
+// TestEngine_OnResponse_HTTPBinDoubleEscapedData reproduces the failing httpbin
+// case exactly: the VM sends a JSON login body, and httpbin reflects both the
+// parsed value (field "json") and the raw request body as a string (field
+// "data"). In "data" the value is JSON-escaped twice (once by us into the body,
+// once by httpbin into the data string) and non-ASCII shows as \uXXXX. Without
+// the extra forms the value in "data" reached the VM unmasked.
+func TestEngine_OnResponse_HTTPBinDoubleEscapedData(t *testing.T) {
+	value := `a"b\c ä & = + % x`
+	e, ph := bodySecretEngine(t, value, "POST /post")
+
+	// 1) Run the real request path to get the exact outgoing body.
+	reqBody := `{"user":"admin","password":"` + ph + `"}`
+	req := bodyReq("POST", "/post", "application/json", reqBody)
+	out, err := e.OnRequest(req, "app.guestoo.de")
+	require.NoError(t, err)
+	sent, _ := io.ReadAll(out.Body)
+	require.NotContains(t, string(sent), ph, "placeholder must be substituted out of the request body")
+
+	// 2) Build httpbin's response: json.password = parsed value, data = the raw
+	//    request body as a (re-escaped) JSON string -- the double-escaped form.
+	respBody := `{"data": "` + pythonJSONString(string(sent)) + `", ` +
+		`"json": {"password": "` + pythonJSONString(value) + `"}}`
+	resp := &http.Response{
+		StatusCode:    200,
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		Header:        http.Header{"Content-Type": {"application/json"}},
+		Body:          io.NopCloser(strings.NewReader(respBody)),
+		ContentLength: int64(len(respBody)),
+	}
+	masked, err := e.OnResponse(resp, nil, "app.guestoo.de")
+	require.NoError(t, err)
+	got, _ := io.ReadAll(masked.Body)
+
+	assert.NotContains(t, string(got), value, "raw value must not reach the VM")
+
+	// Parse like the VM did: decode the outer response, then json.loads(data).
+	var outer struct {
+		Data string `json:"data"`
+		JSON struct {
+			Password string `json:"password"`
+		} `json:"json"`
+	}
+	require.NoError(t, json.Unmarshal(got, &outer), "masked response is still valid JSON")
+	assert.Equal(t, ph, outer.JSON.Password, "json.password is masked")
+
+	var inner struct {
+		Password string `json:"password"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(outer.Data), &inner), "data is still a valid JSON document")
+	assert.Equal(t, ph, inner.Password, "json.loads(data).password is masked, not the real value")
+	assert.NotEqual(t, value, inner.Password)
+}
+
+// \uXXXX (ensure_ascii) rendering of a non-ASCII value is masked.
+func TestEngine_OnResponse_MasksUnicodeEscapeForm(t *testing.T) {
+	value := "pä§wörd"
+	e, ph := bodySecretEngine(t, value, "POST /post")
+	// ensure_ascii form, no surrounding quotes, as it would appear inside a body.
+	body := "x=" + pythonJSONString(value) + "=y"
+	require.Contains(t, body, "\\u00e4", "test input uses the \\uXXXX escape")
+	require.NotContains(t, body, "ä", "test input is the escape, not the literal rune")
+	resp := &http.Response{
+		StatusCode:    200,
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		Header:        http.Header{"Content-Type": {"text/plain"}},
+		Body:          io.NopCloser(strings.NewReader(body)),
+		ContentLength: int64(len(body)),
+	}
+	masked, err := e.OnResponse(resp, nil, "app.guestoo.de")
+	require.NoError(t, err)
+	got, _ := io.ReadAll(masked.Body)
+	assert.NotContains(t, string(got), "\\u00e4", "the \\uXXXX form must be masked")
+	assert.Contains(t, string(got), ph)
+}
+
+// A value reflected into an HTML attribute with named/numeric entities is masked.
+func TestEngine_OnResponse_MasksHTMLEntityForm(t *testing.T) {
+	value := `a & b "c" <d> 'e'`
+	e, ph := bodySecretEngine(t, value, "POST /post")
+	// A login page echoing the password into value="..." with named entities.
+	htmlEntity := strings.NewReplacer("&", "&amp;", `"`, "&quot;", "<", "&lt;", ">", "&gt;", "'", "&#39;").Replace(value)
+	body := `<input name="password" value="` + htmlEntity + `">`
+	resp := &http.Response{
+		StatusCode:    200,
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		Header:        http.Header{"Content-Type": {"text/html"}},
+		Body:          io.NopCloser(strings.NewReader(body)),
+		ContentLength: int64(len(body)),
+	}
+	masked, err := e.OnResponse(resp, nil, "app.guestoo.de")
+	require.NoError(t, err)
+	got, _ := io.ReadAll(masked.Body)
+	assert.NotContains(t, string(got), "&quot;c&quot;", "HTML-entity form must be masked")
+	assert.Contains(t, string(got), ph)
+}
+
+// A long double-escaped form split one byte per read is still masked: the
+// boundary-safe reader must hold back the full longest-pattern window.
+func TestEngine_OnResponse_MasksNestedFormAcrossBoundaries(t *testing.T) {
+	value := `a"b\c ä`
+	e, ph := bodySecretEngine(t, value, "POST /post")
+	nested := pythonJSONString(pythonJSONString(value)) // doubly escaped, as in data
+	full := "lead " + nested + " trail"
+	resp := &http.Response{
+		StatusCode:    200,
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		Header:        http.Header{"Content-Type": {"text/plain"}},
+		Body:          io.NopCloser(&oneByteReader{data: []byte(full)}),
+		ContentLength: -1, // streamed
+	}
+	masked, err := e.OnResponse(resp, nil, "app.guestoo.de")
+	require.NoError(t, err)
+	got, _ := io.ReadAll(masked.Body)
+	assert.NotContains(t, string(got), nested, "boundary-spanning nested form must be masked")
+	assert.Contains(t, string(got), ph)
+}
+
+// Query substitution must URL-encode the value, or special characters produce a
+// malformed query (the observed 400). The server percent-decodes it back.
+func TestEngine_OnRequest_QueryValueIsURLEncoded(t *testing.T) {
+	value := `p&ss wörd"x=+%`
+	e := NewEngine(&api.NetworkConfig{
+		Secrets: map[string]api.Secret{
+			"PW": {Value: value, Hosts: []string{"httpbin.org"}},
+		},
+	})
+	ph := e.GetPlaceholder("PW")
+	req := &http.Request{
+		Method: "GET",
+		Header: http.Header{},
+		URL:    &url.URL{Path: "/get", RawQuery: "password=" + ph + "&k=v"},
+	}
+	out, err := e.OnRequest(req, "httpbin.org")
+	require.NoError(t, err)
+
+	assert.NotContains(t, out.URL.RawQuery, " ", "no raw space in the query")
+	assert.NotContains(t, out.URL.RawQuery, `"`, "no raw quote in the query")
+	vals, err := url.ParseQuery(out.URL.RawQuery)
+	require.NoError(t, err, "query must still parse")
+	assert.Equal(t, value, vals.Get("password"), "value round-trips through percent-decoding")
+	assert.Equal(t, "v", vals.Get("k"))
+}
+
+// A token without special characters is left byte-for-byte unchanged in the
+// query, so existing users are not affected.
+func TestEngine_OnRequest_QueryPlainTokenUnchanged(t *testing.T) {
+	value := "abcDEF123-._~token"
+	e := NewEngine(&api.NetworkConfig{
+		Secrets: map[string]api.Secret{
+			"TOK": {Value: value, Hosts: []string{"httpbin.org"}},
+		},
+	})
+	ph := e.GetPlaceholder("TOK")
+	req := &http.Request{
+		Method: "GET",
+		Header: http.Header{},
+		URL:    &url.URL{Path: "/get", RawQuery: "token=" + ph},
+	}
+	out, err := e.OnRequest(req, "httpbin.org")
+	require.NoError(t, err)
+	assert.Equal(t, "token="+value, out.URL.RawQuery, "a plain token is inserted verbatim")
 }
 
 // oneByteReader yields a single byte per Read to exercise streaming boundaries.

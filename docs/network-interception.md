@@ -140,7 +140,11 @@ For non-SSE responses, replacements are applied to the full response body.
 Secret placeholders are replaced in:
 
 - request headers (including HTTP Basic auth)
-- URL/query string
+- URL/query string — the real value is inserted **URL-encoded** as a query
+  component (`url.QueryEscape`), so a value with spaces, quotes, `&`, `=`, `+`
+  or `%` produces a valid query instead of a malformed one (the server
+  percent-decodes it back). A token of unreserved characters is inserted
+  verbatim, so existing users are unaffected.
 - the request body, only for secrets that explicitly opt in (see below)
 
 ### Why the body is off by default
@@ -173,16 +177,30 @@ only for `application/x-www-form-urlencoded` and `application/json` bodies:
   string (quotes, backslashes, control characters).
 - `Content-Length` is recomputed; a `chunked` request body is converted to a
   definite length.
-- Other content types (multipart, binary) are **not** substituted.
-- A compressed (`Content-Encoding`) request body, or a form/JSON body past the
-  10 MiB buffer cap, is refused (`ErrBodyReplace`) rather than sent unvetted.
+- A compressed (`Content-Encoding`) request body, or any body past the 10 MiB
+  buffer cap, is refused (`ErrBodyReplace`) rather than sent unvetted. The cap
+  applies to every request body once any secret opts into body substitution,
+  because the whole body has to be buffered to scan it for a placeholder.
+
+#### Fail closed on other content types
+
+Other content types are **not** substituted into: `text/plain`, `multipart/
+form-data`, binary payloads and a body with **no** `Content-Type`. If a
+body-replacement secret's placeholder appears in such a body **on a request a
+target admits** (host, method and path all match), the request is **refused**
+(`ErrBodyReplace`) instead of being passed on with the placeholder unreplaced —
+which would silently break the login (the placeholder, not the credential,
+would reach the server). `multipart/form-data` is refused rather than rewritten:
+parsing the parts and recomputing the boundary for the rare file-upload login is
+not worth the risk, and login forms almost never use it.
 
 Opting in also **tightens the leak check**: if an opted-in secret's placeholder
-appears in a form/JSON body of a request that no target admits (wrong host,
-method or path), the request is refused with `ErrSecretLeak`, just as a header
-leak is. Secrets **without** the option are unchanged: their placeholder in a
-body still passes through to an allowed host as before (the tightening is scoped
-to opted-in secrets so existing behaviour does not break).
+appears in a body of a request that no target admits (wrong host, method or
+path), the request is refused with `ErrSecretLeak`, just as a header leak is —
+now for every content type, not only form/JSON. Secrets **without** the option
+are unchanged: their placeholder in a body still passes through to an allowed
+host as before (the tightening is scoped to opted-in secrets so existing
+behaviour does not break).
 
 Configure it with:
 
@@ -195,10 +213,34 @@ Configure it with:
 
 For every response from a host that has a body-replacement secret (not just the
 login response), the real value is replaced with the placeholder before the
-response reaches the VM, in response headers and body, in raw, URL-encoded and
-JSON-escaped forms. To make masking reliable the proxy, on requests to these
-hosts, forces `Accept-Encoding: identity` and strips `Sec-WebSocket-Extensions`
-(so WebSocket frames stay uncompressed). Handling by response shape:
+response reaches the VM, in response headers and body. A server can reflect a
+value in many encodings, so the masker searches for all of these per secret
+(computed once per value, then reused):
+
+- **raw** — the value verbatim.
+- **URL-encoded** — both space forms (`+` and `%20`) and both hex cases
+  (`%C3%A4` and `%c3%a4`), plus the query- and path-component variants.
+- **JSON-string-escaped** — with and without HTML escaping (`&` literal vs.
+  `&`, same for `<`, `>`), and non-ASCII both as literal UTF-8 and as
+  `\uXXXX` (the `ensure_ascii` form httpbin and Python's `json.dumps` emit), in
+  lower- and upper-case hex.
+- **HTML entities** — named (`&amp;`, `&quot;`, `&#39;`) and numeric (`&#34;`),
+  for a value echoed into an HTML `value="..."` attribute.
+- **Base64** — standard and URL-safe, padded and unpadded.
+- **Nested** — each of the above wrapped in up to two further JSON-string-escape
+  layers. This catches the httpbin `data` field, where the raw request body is
+  JSON-escaped a second time, so the value ends up **double**-escaped (the value
+  was escaped once into the request body, then the whole body escaped again into
+  the `data` string). Two layers also cover a body that itself embeds a JSON
+  document reflected once more.
+
+Forms that collapse to an already-seen string (Base64 and URL-escaped forms have
+no JSON metacharacters, so wrapping them changes nothing) are dropped, so a
+value without special characters produces only a handful of patterns.
+
+To make masking reliable the proxy, on requests to these hosts, forces
+`Accept-Encoding: identity` and strips `Sec-WebSocket-Extensions` (so WebSocket
+frames stay uncompressed). Handling by response shape:
 
 - **Buffered, identity/gzip:** fully masked (gzip is decoded first, then the
   `Content-Encoding` is dropped).
@@ -214,6 +256,27 @@ hosts, forces `Accept-Encoding: identity` and strips `Sec-WebSocket-Extensions`
   payload that is not contiguous cleartext is not guaranteed to be masked. The
   guest never holds the real value, so a leak still requires the server to
   reflect the credential in a frame.
+
+#### What pattern masking cannot catch
+
+Masking is a search for known encodings of the value, so some reflections stay
+out of reach. Be aware of these residual risks (the request-side fail-closed
+behaviour is the backstop — the guest only ever holds the placeholder, so a leak
+always requires the server to reflect the real value in a shape not listed
+above):
+
+- **Deeper nesting** than two JSON-escape layers (a body embedding a body
+  embedding a body, reflected again).
+- **Values the server transforms**: a hash, a truncation, a case change, a
+  re-chunked Base64, a re-serialisation that reorders or pretty-prints — the
+  bytes no longer match any precomputed form.
+- **Binary / opaque formats**: protobuf, a compressed field inside an otherwise
+  identity response, an image or PDF the value was rendered into.
+- **Split reflections**: a value broken across non-contiguous bytes (e.g. two
+  WebSocket frames, or interleaved with markup) is not a contiguous match.
+
+These are inherent to a byte-pattern masker. The design leans on them being
+unusual for a login flow and on the value never being in the VM to begin with.
 
 Audit records keep the placeholder, never the real value: the request body is
 recorded before substitution, and `Redact` replaces any real value with its

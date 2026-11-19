@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -30,6 +31,13 @@ type Engine struct {
 	// Eigener Mutex, weil OnRequest e.mu bereits als RLock hält.
 	fileMu    sync.Mutex
 	fileCache map[string]cachedSecret
+
+	// maskForms caches the response-masking search patterns per secret value.
+	// The set is fixed for a given value, so it is computed once (recomputed
+	// only when a file-backed value rotates to a new string). Guarded by its
+	// own mutex so it can be filled while e.mu is held as RLock.
+	maskMu    sync.Mutex
+	maskForms map[string][][]byte
 }
 
 // cachedSecret vermeidet, bei jedem Request die Platte anzufassen; die Datei
@@ -53,6 +61,7 @@ func NewEngine(config *api.NetworkConfig) *Engine {
 		denyRequests: compileDenyRequests(config.DenyRequests),
 		bodyTargets:  make(map[string][]bodyTarget),
 		fileCache:    make(map[string]cachedSecret),
+		maskForms:    make(map[string][][]byte),
 	}
 
 	for name, secret := range config.Secrets {
@@ -293,8 +302,26 @@ func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error
 			continue
 		}
 		if e.bodyTargetMatches(name, req) {
-			if err := pending.substitute(secret.Placeholder, value); err != nil {
-				return nil, err
+			switch {
+			case pending.compressed:
+				// A target admits substitution here, but a compressed body cannot
+				// be read to place the value or even to check for the placeholder:
+				// refuse rather than let the login endpoint receive an unvetted
+				// body.
+				return nil, fmt.Errorf("%w: compressed body to %s %s cannot be vetted for secret %q",
+					api.ErrBodyReplace, req.Method, cleanRequestPath(req), name)
+			case pending.substitutable():
+				if err := pending.substitute(secret.Placeholder, value); err != nil {
+					return nil, err
+				}
+			case pending.containsPlaceholder(secret.Placeholder):
+				// Target admits substitution, but the body's content type is not
+				// one we can safely re-encode into (text/plain, multipart, binary,
+				// missing Content-Type). Fail closed: the placeholder would ride
+				// out unreplaced and the login would silently fail, so refuse with
+				// a clear reason instead.
+				return nil, fmt.Errorf("%w: secret %q placeholder in a %s body to %s %s, which is neither form nor JSON",
+					api.ErrBodyReplace, name, pending.describeType(), req.Method, cleanRequestPath(req))
 			}
 		} else if pending.containsPlaceholder(secret.Placeholder) {
 			// Allowed host, but no target admits this method/path: the
@@ -449,7 +476,12 @@ func (e *Engine) replaceInRequest(req *http.Request, placeholder, value string) 
 
 	if req.URL != nil {
 		if strings.Contains(req.URL.RawQuery, placeholder) {
-			req.URL.RawQuery = strings.ReplaceAll(req.URL.RawQuery, placeholder, value)
+			// RawQuery is percent-encoded text: the real value must be URL-encoded
+			// as a query component, or a value with spaces/quotes/& etc. produces a
+			// malformed query (the observed 400). url.QueryEscape is a no-op for a
+			// token of unreserved characters, so existing tokens are unaffected,
+			// and the server percent-decodes the component back to the real value.
+			req.URL.RawQuery = strings.ReplaceAll(req.URL.RawQuery, placeholder, url.QueryEscape(value))
 		}
 	}
 

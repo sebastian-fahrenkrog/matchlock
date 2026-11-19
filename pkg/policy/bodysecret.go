@@ -3,7 +3,10 @@ package policy
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"html"
 	"io"
 	"mime"
 	"net/http"
@@ -11,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 
 	"github.com/jingkaihe/matchlock/internal/errx"
 	"github.com/jingkaihe/matchlock/pkg/api"
@@ -18,8 +22,10 @@ import (
 
 // maxRequestBodyReplaceBytes caps how much of a request body is buffered for
 // secret substitution. Login forms are tiny; anything past this cannot be vetted
-// in full, so a form/json body over the cap is refused rather than passed on
-// with a secret possibly beyond the horizon.
+// in full, so a body over the cap is refused rather than passed on with a secret
+// possibly beyond the horizon. The cap applies to every request body sent to a
+// host that has a body-replacement secret, whatever its content type, so the
+// leak check can see the whole body.
 const maxRequestBodyReplaceBytes = 10 * 1024 * 1024
 
 // bodyTarget is one compiled Secret.ReplaceInBody entry: the method/path a
@@ -84,32 +90,34 @@ func prepareBodySecretRequest(req *http.Request) {
 	req.Header.Del("Sec-WebSocket-Extensions")
 }
 
-// pendingBody is a request body buffered for substitution. A nil-safe zero value
-// (present=false) means "nothing to do", so every method tolerates a nil
-// receiver and the OnRequest path needs no branching.
+// pendingBody is a request body buffered for substitution and the body leak
+// check. A nil-safe zero value (present=false) means "nothing to do", so every
+// method tolerates a nil receiver and the OnRequest path needs no branching.
 type pendingBody struct {
-	raw        []byte
-	present    bool
-	isForm     bool
-	isJSON     bool
-	compressed bool
-	modified   bool
+	raw         []byte
+	present     bool
+	isForm      bool
+	isJSON      bool
+	compressed  bool
+	modified    bool
+	contentType string
 }
 
-// bufferRequestBody reads the request body into memory when a secret opts into
-// body substitution and the content type is one we substitute into
-// (x-www-form-urlencoded or application/json). Other content types and the
-// no-body-secret case are left completely untouched. A form/json body past the
-// cap is refused (ErrBodyReplace). The caller holds e.mu.
+// bufferRequestBody reads the request body into memory when any secret opts into
+// body substitution. The whole body is buffered regardless of content type --
+// form/json so it can be substituted into, every other type so the leak check
+// can see a placeholder that must not ride out unreplaced, and so a placeholder
+// in a body to a wrong host is still caught. When no secret opts into body
+// substitution the body is left completely untouched (streaming uploads stay
+// intact). A body past the cap is refused (ErrBodyReplace). The caller holds
+// e.mu.
 func (e *Engine) bufferRequestBody(req *http.Request) (*pendingBody, error) {
 	if len(e.bodyTargets) == 0 || req == nil || req.Body == nil {
 		return &pendingBody{}, nil
 	}
 
-	isForm, isJSON := contentTypeKind(req.Header.Get("Content-Type"))
-	if !isForm && !isJSON {
-		return &pendingBody{}, nil
-	}
+	contentType := req.Header.Get("Content-Type")
+	isForm, isJSON := contentTypeKind(contentType)
 
 	limited := io.LimitReader(req.Body, maxRequestBodyReplaceBytes+1)
 	data, err := io.ReadAll(limited)
@@ -123,12 +131,21 @@ func (e *Engine) bufferRequestBody(req *http.Request) (*pendingBody, error) {
 
 	enc := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Encoding")))
 	return &pendingBody{
-		raw:        data,
-		present:    true,
-		isForm:     isForm,
-		isJSON:     isJSON,
-		compressed: enc != "" && enc != "identity",
+		raw:         data,
+		present:     true,
+		isForm:      isForm,
+		isJSON:      isJSON,
+		compressed:  enc != "" && enc != "identity",
+		contentType: contentType,
 	}, nil
+}
+
+// substitutable reports whether the buffered body is a content type we can
+// re-encode a secret into (x-www-form-urlencoded or JSON). Anything else
+// (text/plain, multipart, binary, missing Content-Type) is not: the request is
+// failed closed rather than letting a placeholder through unreplaced.
+func (p *pendingBody) substitutable() bool {
+	return p != nil && p.present && (p.isForm || p.isJSON)
 }
 
 // containsPlaceholder reports whether the buffered body holds the placeholder.
@@ -138,6 +155,15 @@ func (p *pendingBody) containsPlaceholder(placeholder string) bool {
 		return false
 	}
 	return bytes.Contains(p.raw, []byte(placeholder))
+}
+
+// describeType returns the body's Content-Type for error messages, or a marker
+// when none was set.
+func (p *pendingBody) describeType() string {
+	if p == nil || strings.TrimSpace(p.contentType) == "" {
+		return "(no Content-Type)"
+	}
+	return p.contentType
 }
 
 // substitute replaces the placeholder with the correctly encoded real value in
@@ -202,21 +228,218 @@ func contentTypeKind(contentType string) (isForm, isJSON bool) {
 	}
 }
 
-// jsonEscapeInner returns s escaped as the inside of a JSON string literal
-// (quotes, backslashes and control characters escaped) without the surrounding
-// quotes, so it can be dropped into a raw JSON body in place of a placeholder.
-// HTML escaping is disabled: a bare <, > or & stays literal, which is valid in
-// a JSON string and matches what most servers expect.
-func jsonEscapeInner(s string) string {
+// jsonEscapeGo escapes s as the inside of a JSON string literal using the
+// standard-library encoder, with HTML escaping either on (<, >, & become
+// <, >, &) or off (they stay literal). Non-ASCII stays as
+// literal UTF-8. The surrounding quotes are trimmed so the result drops into a
+// raw JSON body in place of a placeholder.
+func jsonEscapeGo(s string, escapeHTML bool) string {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
+	enc.SetEscapeHTML(escapeHTML)
 	if err := enc.Encode(s); err != nil {
 		return s
 	}
 	out := strings.TrimRight(buf.String(), "\n")
 	out = strings.TrimPrefix(out, "\"")
 	out = strings.TrimSuffix(out, "\"")
+	return out
+}
+
+// jsonEscapeInner is the exact encoding used to substitute a secret into a JSON
+// request body: HTML escaping off, non-ASCII literal. Response masking looks for
+// this form (and many others) on the way back.
+func jsonEscapeInner(s string) string {
+	return jsonEscapeGo(s, false)
+}
+
+// asciiFold rewrites every non-ASCII rune of an already-JSON-escaped string as a
+// \uXXXX escape (surrogate pairs for astral runes), turning the literal-UTF-8
+// form into the "ensure_ascii" form that httpbin, Python's json.dumps and many
+// other servers emit. upper selects upper-case hex digits (ä) over the
+// lower-case default (ä); servers differ, so both forms are generated.
+func asciiFold(s string, upper bool) string {
+	hasNonASCII := false
+	for _, r := range s {
+		if r >= 0x80 {
+			hasNonASCII = true
+			break
+		}
+	}
+	if !hasNonASCII {
+		return s
+	}
+	format := `\u%04x`
+	if upper {
+		format = `\u%04X`
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if r < 0x80 {
+			b.WriteRune(r)
+			continue
+		}
+		if r > 0xFFFF {
+			r1, r2 := utf16.EncodeRune(r)
+			fmt.Fprintf(&b, format, r1)
+			fmt.Fprintf(&b, format, r2)
+			continue
+		}
+		fmt.Fprintf(&b, format, r)
+	}
+	return b.String()
+}
+
+// shiftHex converts a single hex digit's case; non-hex bytes pass through.
+func shiftHex(c byte, toUpper bool) byte {
+	if toUpper {
+		if c >= 'a' && c <= 'f' {
+			return c - ('a' - 'A')
+		}
+		return c
+	}
+	if c >= 'A' && c <= 'F' {
+		return c + ('a' - 'A')
+	}
+	return c
+}
+
+// shiftPercentHexCase rewrites the two hex digits after every '%' to the given
+// case, so %C3%A4 and %c3%a4 are both generated (servers emit either).
+func shiftPercentHexCase(s string, toUpper bool) string {
+	b := []byte(s)
+	for i := 0; i+2 < len(b); i++ {
+		if b[i] != '%' {
+			continue
+		}
+		b[i+1] = shiftHex(b[i+1], toUpper)
+		b[i+2] = shiftHex(b[i+2], toUpper)
+		i += 2
+	}
+	return string(b)
+}
+
+// htmlEscapeNamed encodes the HTML metacharacters with named entities, the form
+// a templating engine typically writes a reflected value into an attribute as
+// (&quot;, &#39;). Go's html.EscapeString (used alongside this) emits the
+// numeric &#34;/&#39; variants; both are generated so either reflection matches.
+var htmlNamedReplacer = strings.NewReplacer(
+	"&", "&amp;",
+	"<", "&lt;",
+	">", "&gt;",
+	`"`, "&quot;",
+	"'", "&#39;",
+)
+
+func htmlEscapeNamed(s string) string {
+	return htmlNamedReplacer.Replace(s)
+}
+
+// primaryForms lists the direct encodings a server might reflect a raw secret
+// value in: raw, URL-encoded (both space forms and both hex cases), JSON-string
+// escaped (HTML on/off, non-ASCII literal and \uXXXX in both hex cases), HTML
+// entities (named and numeric) and Base64 (standard and URL-safe, padded and
+// unpadded). The nested (reflected-again) forms are built from these by
+// secretValueForms.
+func primaryForms(value string) []string {
+	query := url.QueryEscape(value)                     // space -> '+', upper-case hex
+	querySpace := strings.ReplaceAll(query, "+", "%20") // space -> '%20'
+	jsonPlain := jsonEscapeGo(value, false)
+	jsonHTML := jsonEscapeGo(value, true)
+
+	return []string{
+		value,
+
+		query,
+		querySpace,
+		shiftPercentHexCase(query, false),
+		shiftPercentHexCase(querySpace, false),
+		url.PathEscape(value),
+
+		jsonPlain,
+		jsonHTML,
+		asciiFold(jsonPlain, false),
+		asciiFold(jsonHTML, false),
+		asciiFold(jsonPlain, true),
+		asciiFold(jsonHTML, true),
+
+		htmlEscapeNamed(value),
+		html.EscapeString(value),
+
+		base64.StdEncoding.EncodeToString([]byte(value)),
+		base64.RawStdEncoding.EncodeToString([]byte(value)),
+		base64.URLEncoding.EncodeToString([]byte(value)),
+		base64.RawURLEncoding.EncodeToString([]byte(value)),
+	}
+}
+
+// jsonWrapVariants returns s escaped once more as a JSON string, in the four
+// combinations of HTML-escaping on/off and ensure_ascii on/off. This is the
+// "reflected again inside a JSON string" step: httpbin's `data` field is the raw
+// request body re-escaped exactly this way.
+func jsonWrapVariants(s string) []string {
+	plain := jsonEscapeGo(s, false)
+	withHTML := jsonEscapeGo(s, true)
+	return []string{
+		plain,
+		withHTML,
+		asciiFold(plain, false),
+		asciiFold(withHTML, false),
+	}
+}
+
+// maxResponseMaskNesting is how many extra JSON-string-escape layers are wrapped
+// around each primary form. One layer already catches httpbin's `data` field
+// (the value is JSON-escaped once into the request body, then the whole body is
+// JSON-escaped again into `data`); two covers a body that itself embeds a JSON
+// document reflected once more (`data`-of-`data`). Beyond that the shapes stop
+// being realistic and the request side fails closed, so the line is drawn here.
+const maxResponseMaskNesting = 2
+
+// secretValueForms returns every encoded form of value the response masker
+// searches for, de-duplicated. It is computed once per distinct value (cached by
+// the Engine) because the set is fixed for a given secret value. Forms that
+// collapse to an already-seen string (e.g. Base64 or a URL-escaped form has no
+// JSON metacharacters, so wrapping it changes nothing) are dropped, which keeps
+// the set small for values without special characters.
+func secretValueForms(value string) [][]byte {
+	if value == "" {
+		return nil
+	}
+
+	seen := make(map[string]struct{})
+	var out [][]byte
+	add := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		if _, ok := seen[s]; ok {
+			return false
+		}
+		seen[s] = struct{}{}
+		out = append(out, []byte(s))
+		return true
+	}
+
+	var frontier []string
+	for _, f := range primaryForms(value) {
+		if add(f) {
+			frontier = append(frontier, f)
+		}
+	}
+
+	for depth := 0; depth < maxResponseMaskNesting && len(frontier) > 0; depth++ {
+		var next []string
+		for _, f := range frontier {
+			for _, wrapped := range jsonWrapVariants(f) {
+				if add(wrapped) {
+					next = append(next, wrapped)
+				}
+			}
+		}
+		frontier = next
+	}
+
 	return out
 }
 
@@ -243,8 +466,8 @@ func orderReplacements(reps []replacement) []replacement {
 		seen[key] = struct{}{}
 		out = append(out, r)
 	}
-	// Insertion sort by descending from-length: the list is tiny (a few forms
-	// per secret) and this keeps the ordering stable and dependency-free.
+	// Insertion sort by descending from-length: the list is small and this keeps
+	// the ordering stable and dependency-free.
 	for i := 1; i < len(out); i++ {
 		for j := i; j > 0 && len(out[j].from) > len(out[j-1].from); j-- {
 			out[j], out[j-1] = out[j-1], out[j]
@@ -263,6 +486,37 @@ func maxFromLen(reps []replacement) int {
 	return m
 }
 
+// replMatcher indexes replacements by their first byte so a position in the
+// input is tested only against the patterns that could start there. With many
+// encoded forms per secret this keeps the per-byte cost small while preserving
+// longest-match-first (orderReplacements sorts, and the per-byte buckets keep
+// that order). maxFrom is the longest pattern, the boundary window the streaming
+// reader must hold back.
+type replMatcher struct {
+	byFirst [256][]replacement
+	maxFrom int
+}
+
+func newReplMatcher(reps []replacement) *replMatcher {
+	ordered := orderReplacements(reps)
+	m := &replMatcher{maxFrom: maxFromLen(ordered)}
+	for _, r := range ordered {
+		first := r.from[0]
+		m.byFirst[first] = append(m.byFirst[first], r)
+	}
+	return m
+}
+
+// matchAt returns the longest replacement whose from matches buf at i, or false.
+func (m *replMatcher) matchAt(buf []byte, i int) (replacement, bool) {
+	for _, r := range m.byFirst[buf[i]] {
+		if i+len(r.from) <= len(buf) && bytes.Equal(buf[i:i+len(r.from)], r.from) {
+			return r, true
+		}
+	}
+	return replacement{}, false
+}
+
 // applyReplacements masks every occurrence of each from with its to, longest
 // pattern first. Used for buffered bodies and header values.
 func applyReplacements(buf []byte, reps []replacement) []byte {
@@ -277,16 +531,14 @@ func applyReplacements(buf []byte, reps []replacement) []byte {
 // read boundary is still caught; at EOF the held-back tail is flushed.
 type replacingReader struct {
 	src     io.Reader
-	reps    []replacement
-	maxFrom int
+	matcher *replMatcher
 	buf     []byte
 	out     []byte
 	eof     bool
 }
 
 func newReplacingReader(src io.Reader, reps []replacement) *replacingReader {
-	ordered := orderReplacements(reps)
-	return &replacingReader{src: src, reps: ordered, maxFrom: maxFromLen(ordered)}
+	return &replacingReader{src: src, matcher: newReplMatcher(reps)}
 }
 
 func (r *replacingReader) Read(p []byte) (int, error) {
@@ -319,21 +571,14 @@ func (r *replacingReader) Read(p []byte) (int, error) {
 func (r *replacingReader) process() {
 	i := 0
 	for i < len(r.buf) {
-		matched := false
-		for _, rep := range r.reps {
-			if i+len(rep.from) <= len(r.buf) && bytes.Equal(r.buf[i:i+len(rep.from)], rep.from) {
-				r.out = append(r.out, rep.to...)
-				i += len(rep.from)
-				matched = true
-				break
-			}
-		}
-		if matched {
+		if rep, ok := r.matcher.matchAt(r.buf, i); ok {
+			r.out = append(r.out, rep.to...)
+			i += len(rep.from)
 			continue
 		}
 		// Not at EOF and too close to the end to rule out a longer match that
 		// spans into the next read: keep the tail for later.
-		if !r.eof && len(r.buf)-i < r.maxFrom {
+		if !r.eof && len(r.buf)-i < r.matcher.maxFrom {
 			break
 		}
 		r.out = append(r.out, r.buf[i])
@@ -361,9 +606,23 @@ func (m *multiCloseReader) Close() error {
 	return err
 }
 
+// valueForms returns the cached set of encoded search forms for value,
+// computing it once per distinct value. Guarded by maskMu so it is safe to fill
+// while e.mu is held as RLock.
+func (e *Engine) valueForms(value string) [][]byte {
+	e.maskMu.Lock()
+	defer e.maskMu.Unlock()
+	if forms, ok := e.maskForms[value]; ok {
+		return forms
+	}
+	forms := secretValueForms(value)
+	e.maskForms[value] = forms
+	return forms
+}
+
 // responseReplacements builds the value->placeholder substitutions for every
-// body-secret whose hosts admit this response's host, in raw, URL-encoded and
-// JSON-escaped forms. The caller holds e.mu.
+// body-secret whose hosts admit this response's host, covering every encoded
+// form in secretValueForms. The caller holds e.mu.
 func (e *Engine) responseReplacements(host string) []replacement {
 	var reps []replacement
 	for name := range e.bodyTargets {
@@ -379,13 +638,8 @@ func (e *Engine) responseReplacements(host string) []replacement {
 			continue
 		}
 		placeholder := []byte(secret.Placeholder)
-		forms := map[string]struct{}{
-			value:                  {},
-			url.QueryEscape(value): {},
-			jsonEscapeInner(value): {},
-		}
-		for form := range forms {
-			reps = append(reps, replacement{from: []byte(form), to: placeholder})
+		for _, form := range e.valueForms(value) {
+			reps = append(reps, replacement{from: form, to: placeholder})
 		}
 	}
 	return reps
