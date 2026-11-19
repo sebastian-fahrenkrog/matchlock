@@ -2,6 +2,8 @@ package api
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -59,10 +61,45 @@ func TestValidateSecretBodyTargets_MinValueLength(t *testing.T) {
 	noBody := map[string]Secret{"PW": {Value: "ab", Hosts: []string{"x"}}}
 	require.NoError(t, ValidateSecretBodyTargets(noBody))
 
-	// A file-backed body secret is not length-checked here (value read at runtime;
-	// the engine refuses to substitute a too-short one at request time).
-	fileBacked := map[string]Secret{"PW": {ValueFile: "/tmp/x", Hosts: []string{"x"}, ReplaceInBody: []string{"POST /auth"}}}
-	require.NoError(t, ValidateSecretBodyTargets(fileBacked))
+	// The floor counts bytes, not characters: 7 characters in 8 bytes pass,
+	// 4 characters in 8 bytes pass, 7 ASCII characters do not.
+	for value, wantOK := range map[string]bool{"wörd-ab": true, "äöüß": true, "abcdefg": false, "äöü": false} {
+		err := ValidateSecretBodyTargets(map[string]Secret{"PW": {Value: value, Hosts: []string{"x"}, ReplaceInBody: []string{"POST /auth"}}})
+		if wantOK {
+			assert.NoErrorf(t, err, "%q is %d bytes", value, len(value))
+		} else {
+			assert.ErrorIsf(t, err, ErrInvalidConfig, "%q is %d bytes", value, len(value))
+		}
+	}
+}
+
+// A file-backed body secret is checked at config time when its file can be read
+// then, with the same trimming the engine applies; a file that is not there yet
+// is left to the engine's check at request time.
+func TestValidateSecretBodyTargets_FileBackedValue(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+		return path
+	}
+	secret := func(path string, targets ...string) map[string]Secret {
+		return map[string]Secret{"PW": {ValueFile: path, Hosts: []string{"x"}, ReplaceInBody: targets}}
+	}
+
+	err := ValidateSecretBodyTargets(secret(write("short", "abcdefg\n"), "POST /auth"))
+	require.ErrorIs(t, err, ErrInvalidConfig)
+	assert.NotContains(t, err.Error(), "abcdefg", "the value itself must not appear in the error")
+	require.ErrorIs(t, (&NetworkConfig{Secrets: secret(write("short2", "tiny"), "POST /auth")}).Validate(), ErrInvalidConfig)
+
+	require.NoError(t, ValidateSecretBodyTargets(secret(write("ok", "abcdefgh\n"), "POST /auth")))
+	require.NoError(t, ValidateSecretBodyTargets(secret(write("empty", "\n"), "POST /auth")), "an empty file is not a short value")
+	require.NoError(t, ValidateSecretBodyTargets(secret(filepath.Join(dir, "missing"), "POST /auth")), "an unreadable file is checked on use")
+	require.NoError(t, ValidateSecretBodyTargets(secret(write("nobody", "tiny"))), "no body replacement, no floor")
+
+	// The file wins over an inline value, as it does in the engine.
+	both := map[string]Secret{"PW": {Value: "long-enough-inline", ValueFile: write("short3", "tiny"), Hosts: []string{"x"}, ReplaceInBody: []string{"POST /auth"}}}
+	require.ErrorIs(t, ValidateSecretBodyTargets(both), ErrInvalidConfig)
 }
 
 func TestParseSecretBodyTarget(t *testing.T) {

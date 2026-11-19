@@ -90,21 +90,21 @@ func TestEngine_OnRequest_JSONBodyReplacement_SpecialChars(t *testing.T) {
 }
 
 func TestEngine_OnRequest_BodyLeak_WrongHost(t *testing.T) {
-	e, ph := bodySecretEngine(t, "pw", "POST /auth")
+	e, ph := bodySecretEngine(t, "pw-secret-1", "POST /auth")
 	req := bodyReq("POST", "/auth/", "application/x-www-form-urlencoded", "password="+ph)
 	_, err := e.OnRequest(req, "evil.com")
 	require.ErrorIs(t, err, api.ErrSecretLeak)
 }
 
 func TestEngine_OnRequest_BodyLeak_WrongMethod(t *testing.T) {
-	e, ph := bodySecretEngine(t, "pw", "POST /auth")
+	e, ph := bodySecretEngine(t, "pw-secret-1", "POST /auth")
 	req := bodyReq("GET", "/auth/", "application/x-www-form-urlencoded", "password="+ph)
 	_, err := e.OnRequest(req, "app.guestoo.de")
 	require.ErrorIs(t, err, api.ErrSecretLeak)
 }
 
 func TestEngine_OnRequest_BodyLeak_WrongPath(t *testing.T) {
-	e, ph := bodySecretEngine(t, "pw", "POST /auth")
+	e, ph := bodySecretEngine(t, "pw-secret-1", "POST /auth")
 	req := bodyReq("POST", "/other", "application/x-www-form-urlencoded", "password="+ph)
 	_, err := e.OnRequest(req, "app.guestoo.de")
 	require.ErrorIs(t, err, api.ErrSecretLeak)
@@ -129,7 +129,7 @@ func TestEngine_OnRequest_NoOption_BodyUnchangedAndNoLeak(t *testing.T) {
 }
 
 func TestEngine_OnRequest_CompressedBodyRefused(t *testing.T) {
-	e, ph := bodySecretEngine(t, "pw", "POST /auth")
+	e, ph := bodySecretEngine(t, "pw-secret-1", "POST /auth")
 	req := bodyReq("POST", "/auth/", "application/json", `{"password":"`+ph+`"}`)
 	req.Header.Set("Content-Encoding", "gzip")
 	_, err := e.OnRequest(req, "app.guestoo.de")
@@ -137,7 +137,7 @@ func TestEngine_OnRequest_CompressedBodyRefused(t *testing.T) {
 }
 
 func TestEngine_OnRequest_OversizeBodyRefused(t *testing.T) {
-	e, ph := bodySecretEngine(t, "pw", "POST /auth")
+	e, ph := bodySecretEngine(t, "pw-secret-1", "POST /auth")
 	big := "password=" + ph + strings.Repeat("x", maxRequestBodyReplaceBytes+10)
 	req := bodyReq("POST", "/auth/", "application/x-www-form-urlencoded", big)
 	_, err := e.OnRequest(req, "app.guestoo.de")
@@ -159,7 +159,7 @@ func TestEngine_OnRequest_ForcesIdentityAndStripsWSExtensions(t *testing.T) {
 // content type cannot be re-encoded, so letting the placeholder ride out would
 // silently break the login. (Before fail-closed this body passed through.)
 func TestEngine_OnRequest_BinaryBodyOnTargetRejected(t *testing.T) {
-	e, ph := bodySecretEngine(t, "pw", "POST /auth")
+	e, ph := bodySecretEngine(t, "pw-secret-1", "POST /auth")
 	body := "binary " + ph + " payload"
 	req := bodyReq("POST", "/auth/", "application/octet-stream", body)
 	_, err := e.OnRequest(req, "app.guestoo.de")
@@ -168,7 +168,7 @@ func TestEngine_OnRequest_BinaryBodyOnTargetRejected(t *testing.T) {
 
 // text/plain with the placeholder on a matching target is failed closed.
 func TestEngine_OnRequest_TextPlainOnTargetRejected(t *testing.T) {
-	e, ph := bodySecretEngine(t, "pw", "POST /auth")
+	e, ph := bodySecretEngine(t, "pw-secret-1", "POST /auth")
 	req := bodyReq("POST", "/auth/", "text/plain", "password is "+ph)
 	_, err := e.OnRequest(req, "app.guestoo.de")
 	require.ErrorIs(t, err, api.ErrBodyReplace)
@@ -177,7 +177,7 @@ func TestEngine_OnRequest_TextPlainOnTargetRejected(t *testing.T) {
 // A missing Content-Type with the placeholder on a matching target is failed
 // closed (we cannot tell how to encode it, so we refuse).
 func TestEngine_OnRequest_MissingContentTypeOnTargetRejected(t *testing.T) {
-	e, ph := bodySecretEngine(t, "pw", "POST /auth")
+	e, ph := bodySecretEngine(t, "pw-secret-1", "POST /auth")
 	req := bodyReq("POST", "/auth/", "", "password="+ph)
 	_, err := e.OnRequest(req, "app.guestoo.de")
 	require.ErrorIs(t, err, api.ErrBodyReplace)
@@ -187,7 +187,7 @@ func TestEngine_OnRequest_MissingContentTypeOnTargetRejected(t *testing.T) {
 // boundary for the rare file-upload login is not worth the risk); a placeholder
 // in one is failed closed.
 func TestEngine_OnRequest_MultipartOnTargetRejected(t *testing.T) {
-	e, ph := bodySecretEngine(t, "pw", "POST /auth")
+	e, ph := bodySecretEngine(t, "pw-secret-1", "POST /auth")
 	body := "--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n" + ph + "\r\n--b--\r\n"
 	req := bodyReq("POST", "/auth/", "multipart/form-data; boundary=b", body)
 	_, err := e.OnRequest(req, "app.guestoo.de")
@@ -197,7 +197,7 @@ func TestEngine_OnRequest_MultipartOnTargetRejected(t *testing.T) {
 // A non-form/json body to a body-secret host that does NOT carry the placeholder
 // passes through untouched: fail-closed only fires on an actual placeholder.
 func TestEngine_OnRequest_TextPlainWithoutPlaceholderPasses(t *testing.T) {
-	e, _ := bodySecretEngine(t, "pw", "POST /auth")
+	e, _ := bodySecretEngine(t, "pw-secret-1", "POST /auth")
 	body := "just some plain text, no secret here"
 	req := bodyReq("POST", "/auth/", "text/plain", body)
 	out, err := e.OnRequest(req, "app.guestoo.de")

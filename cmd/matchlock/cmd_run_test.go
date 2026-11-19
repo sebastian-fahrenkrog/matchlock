@@ -388,7 +388,7 @@ func TestRunSecretFromFileMultipleHosts(t *testing.T) {
 
 func TestParseRunSecretsAppliesBodyTarget(t *testing.T) {
 	secrets, err := parseRunSecrets(
-		[]string{"GUESTOO_PW=s3cr3t@app.guestoo.de"},
+		[]string{"GUESTOO_PW=s3cr3t-pass@app.guestoo.de"},
 		nil,
 		"",
 		nil,
@@ -402,7 +402,7 @@ func TestParseRunSecretsAppliesBodyTarget(t *testing.T) {
 func TestParseRunSecretsRejectsInvalidBodyTarget(t *testing.T) {
 	// "POST" alone is not a valid "METHOD PATH-REGEX" target.
 	_, err := parseRunSecrets(
-		[]string{"GUESTOO_PW=s3cr3t@app.guestoo.de"},
+		[]string{"GUESTOO_PW=s3cr3t-pass@app.guestoo.de"},
 		nil,
 		"",
 		nil,
@@ -424,7 +424,7 @@ func TestLoadSecretsFilePreservesReplaceInBodyAndValueFile(t *testing.T) {
 	path := filepath.Join(dir, "secrets.json")
 	payload := map[string]map[string]any{
 		"GUESTOO_PW": {
-			"value":           "s3cr3t",
+			"value":           "s3cr3t-pass",
 			"value_file":      "/host/only/pw",
 			"hosts":           []string{"app.guestoo.de"},
 			"replace_in_body": []string{"POST /auth"},
@@ -449,7 +449,7 @@ func TestParseRunSecretsValidatesBodyTargetFromFile(t *testing.T) {
 	path := filepath.Join(dir, "secrets.json")
 	payload := map[string]map[string]any{
 		"GUESTOO_PW": {
-			"value":           "s3cr3t",
+			"value":           "s3cr3t-pass",
 			"hosts":           []string{"app.guestoo.de"},
 			"replace_in_body": []string{"POST"}, // invalid target
 		},

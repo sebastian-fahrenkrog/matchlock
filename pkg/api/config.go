@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -180,17 +181,22 @@ func ParseBodyTarget(entry string) (string, *regexp.Regexp, error) {
 }
 
 // MinBodySecretValueLen is the shortest value a body-replacement secret may
-// have. Response masking searches for the value in many encodings, so a short
-// value matches unrelated bytes and corrupts responses (measured: a 3-byte value
-// hit ~4 times in 1 MiB of random text; 8 bytes of base64-like entropy brings the
-// expected hits in 1 MiB below ~10^-6). Inline values are checked here; values
-// from a file are checked when the engine first uses them (OnRequest refuses to
-// substitute a shorter one, so the real value never leaves), so the floor holds
-// for every source. High-entropy values well above this are recommended.
+// have, counted in bytes of the value as stored (UTF-8), not in characters:
+// "wörd-ab" is 7 characters but 8 bytes and passes. Bytes are what the masking
+// searches for, so bytes are what decides how easily unrelated data matches.
+// Response masking searches for the value in many encodings, so a short value
+// matches unrelated bytes and corrupts responses (measured: a 3-byte value hit
+// ~4 times in 1 MiB of random text; 8 bytes of base64-like entropy brings the
+// expected hits in 1 MiB below ~10^-6). Inline values are checked at config
+// time, and so is a file-backed value whose file is readable then. A file that
+// only becomes readable or changes later is checked when the engine uses it
+// (OnRequest refuses to substitute a shorter value, so the real value never
+// leaves), so the floor holds for every source. High-entropy values well above
+// this are recommended.
 const MinBodySecretValueLen = 8
 
 // ValidateSecretBodyTargets checks every ReplaceInBody entry of every secret and
-// enforces a minimum length on inline body-secret values.
+// enforces the minimum length on body-secret values that can be read now.
 func ValidateSecretBodyTargets(secrets map[string]Secret) error {
 	for name, secret := range secrets {
 		for _, entry := range secret.ReplaceInBody {
@@ -198,11 +204,31 @@ func ValidateSecretBodyTargets(secrets map[string]Secret) error {
 				return errx.With(ErrInvalidConfig, ": secret %q: %v", name, err)
 			}
 		}
-		if len(secret.ReplaceInBody) > 0 && secret.ValueFile == "" && secret.Value != "" && len([]byte(secret.Value)) < MinBodySecretValueLen {
-			return errx.With(ErrInvalidConfig, ": secret %q: replace_in_body requires an inline value of at least %d bytes (response masking of a shorter value would corrupt unrelated bytes)", name, MinBodySecretValueLen)
+		if len(secret.ReplaceInBody) == 0 {
+			continue
+		}
+		value, source := secret.Value, "inline value"
+		if secret.ValueFile != "" {
+			value, source = readSecretFileValue(secret.ValueFile), "value in "+secret.ValueFile
+		}
+		if value != "" && len(value) < MinBodySecretValueLen {
+			return errx.With(ErrInvalidConfig, ": secret %q: replace_in_body requires a value of at least %d bytes, the %s has %d (response masking of a shorter value would corrupt unrelated bytes)",
+				name, MinBodySecretValueLen, source, len(value))
 		}
 	}
 	return nil
+}
+
+// readSecretFileValue returns a file-backed secret's current value the way the
+// policy engine reads it (surrounding whitespace trimmed), or "" when the file
+// cannot be read yet. An unreadable file is not an error here: the value may be
+// provisioned after start, and the engine checks it again on use.
+func readSecretFileValue(path string) string {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(content))
 }
 
 // GetDNSServers returns the configured DNS servers or defaults.
