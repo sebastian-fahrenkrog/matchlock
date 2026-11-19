@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
-	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -13,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jingkaihe/matchlock/internal/errx"
 	"github.com/jingkaihe/matchlock/pkg/api"
 )
 
@@ -32,12 +32,12 @@ type Engine struct {
 	fileMu    sync.Mutex
 	fileCache map[string]cachedSecret
 
-	// maskForms caches the response-masking search patterns per secret value.
-	// The set is fixed for a given value, so it is computed once (recomputed
-	// only when a file-backed value rotates to a new string). Guarded by its
-	// own mutex so it can be filled while e.mu is held as RLock.
-	maskMu    sync.Mutex
-	maskForms map[string][][]byte
+	// maskMatchers caches the compiled response-masking matcher per
+	// value+placeholder. The matcher is fixed for a given value, so it is built
+	// once (rebuilt only when a file-backed value rotates to a new string).
+	// Guarded by its own mutex so it can be filled while e.mu is held as RLock.
+	maskMu       sync.Mutex
+	maskMatchers map[string]*secretMatcher
 }
 
 // cachedSecret vermeidet, bei jedem Request die Platte anzufassen; die Datei
@@ -61,7 +61,7 @@ func NewEngine(config *api.NetworkConfig) *Engine {
 		denyRequests: compileDenyRequests(config.DenyRequests),
 		bodyTargets:  make(map[string][]bodyTarget),
 		fileCache:    make(map[string]cachedSecret),
-		maskForms:    make(map[string][][]byte),
+		maskMatchers: make(map[string]*secretMatcher),
 	}
 
 	for name, secret := range config.Secrets {
@@ -256,7 +256,7 @@ func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error
 	// placeholder stays a placeholder, and the reason names the rule so the
 	// agent asks for the right thing instead of probing.
 	if rule := e.deniedRequest(req, host); rule != nil {
-		return nil, fmt.Errorf("%w: %s %s %s (rule %q)", api.ErrRequestDenied, req.Method, host, cleanRequestPath(req), rule.raw)
+		return nil, errx.With(api.ErrRequestDenied, ": %s %s %s (rule %q)", req.Method, host, cleanRequestPath(req), rule.raw)
 	}
 
 	if err := e.applyBeforeNetworkRules(req, host); err != nil {
@@ -308,8 +308,8 @@ func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error
 				// be read to place the value or even to check for the placeholder:
 				// refuse rather than let the login endpoint receive an unvetted
 				// body.
-				return nil, fmt.Errorf("%w: compressed body to %s %s cannot be vetted for secret %q",
-					api.ErrBodyReplace, req.Method, cleanRequestPath(req), name)
+				return nil, errx.With(api.ErrBodyReplace, ": compressed body to %s %s cannot be vetted for secret %q",
+					req.Method, cleanRequestPath(req), name)
 			case pending.substitutable():
 				if err := pending.substitute(secret.Placeholder, value); err != nil {
 					return nil, err
@@ -320,8 +320,8 @@ func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error
 				// missing Content-Type). Fail closed: the placeholder would ride
 				// out unreplaced and the login would silently fail, so refuse with
 				// a clear reason instead.
-				return nil, fmt.Errorf("%w: secret %q placeholder in a %s body to %s %s, which is neither form nor JSON",
-					api.ErrBodyReplace, name, pending.describeType(), req.Method, cleanRequestPath(req))
+				return nil, errx.With(api.ErrBodyReplace, ": secret %q placeholder in a %s body to %s %s, which is neither form nor JSON",
+					name, pending.describeType(), req.Method, cleanRequestPath(req))
 			}
 		} else if pending.containsPlaceholder(secret.Placeholder) {
 			// Allowed host, but no target admits this method/path: the

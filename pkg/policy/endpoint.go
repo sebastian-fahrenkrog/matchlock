@@ -3,10 +3,11 @@ package policy
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"strconv"
 	"strings"
+
+	"github.com/jingkaihe/matchlock/internal/errx"
 )
 
 // ErrResolvedAddressDenied is returned when every address an allowed hostname
@@ -179,7 +180,7 @@ func (e *Engine) DialAddress(ctx context.Context, host string, port int) (string
 	}
 
 	if len(addrs) == 0 {
-		return "", fmt.Errorf("%w: %s resolved to no address", ErrResolvedAddressDenied, host)
+		return "", errx.With(ErrResolvedAddressDenied, ": %s resolved to no address", host)
 	}
 
 	local := append(localAddresses(), e.hostAddresses()...)
@@ -191,7 +192,7 @@ func (e *Engine) DialAddress(ctx context.Context, host string, port int) (string
 		}
 		lastClass = class
 	}
-	return "", fmt.Errorf("%w: %s resolved to a %s address", ErrResolvedAddressDenied, host, lastClass)
+	return "", errx.With(ErrResolvedAddressDenied, ": %s resolved to a %s address", host, lastClass)
 }
 
 func (e *Engine) dnsAllowlistEnabled() bool {

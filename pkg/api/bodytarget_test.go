@@ -45,6 +45,25 @@ func TestValidateSecretBodyTargets(t *testing.T) {
 	assert.ErrorIs(t, cfg.Validate(), ErrInvalidConfig)
 }
 
+func TestValidateSecretBodyTargets_MinValueLength(t *testing.T) {
+	// A short inline value for a body-replacement secret is rejected.
+	short := map[string]Secret{"PW": {Value: "ab", Hosts: []string{"x"}, ReplaceInBody: []string{"POST /auth"}}}
+	require.ErrorIs(t, ValidateSecretBodyTargets(short), ErrInvalidConfig)
+	require.ErrorIs(t, (&NetworkConfig{Secrets: short}).Validate(), ErrInvalidConfig)
+
+	// A value at the floor is accepted.
+	okLen := map[string]Secret{"PW": {Value: "abcd", Hosts: []string{"x"}, ReplaceInBody: []string{"POST /auth"}}}
+	require.NoError(t, ValidateSecretBodyTargets(okLen))
+
+	// A short value WITHOUT body replacement is unaffected.
+	noBody := map[string]Secret{"PW": {Value: "ab", Hosts: []string{"x"}}}
+	require.NoError(t, ValidateSecretBodyTargets(noBody))
+
+	// A file-backed body secret is not length-checked here (value read at runtime).
+	fileBacked := map[string]Secret{"PW": {ValueFile: "/tmp/x", Hosts: []string{"x"}, ReplaceInBody: []string{"POST /auth"}}}
+	require.NoError(t, ValidateSecretBodyTargets(fileBacked))
+}
+
 func TestParseSecretBodyTarget(t *testing.T) {
 	name, target, err := ParseSecretBodyTarget("GUESTOO_PW=POST /auth")
 	require.NoError(t, err)

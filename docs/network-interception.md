@@ -145,6 +145,12 @@ Secret placeholders are replaced in:
   or `%` produces a valid query instead of a malformed one (the server
   percent-decodes it back). A token of unreserved characters is inserted
   verbatim, so existing users are unaffected.
+
+  **Behaviour change:** before, the raw value was spliced into the query
+  unencoded (which produced a 400 for values with special characters). It is now
+  percent-encoded. A secret whose value is **already** percent-encoded in its
+  source would therefore be encoded a second time (`%` → `%25`) and reach the
+  server double-encoded. Store the decoded value, not a pre-encoded one.
 - the request body, only for secrets that explicitly opt in (see below)
 
 ### Why the body is off by default
@@ -213,30 +219,51 @@ Configure it with:
 
 For every response from a host that has a body-replacement secret (not just the
 login response), the real value is replaced with the placeholder before the
-response reaches the VM, in response headers and body. A server can reflect a
-value in many encodings, so the masker searches for all of these per secret
-(computed once per value, then reused):
+response reaches the VM, in response headers, body and trailers.
 
-- **raw** — the value verbatim.
-- **URL-encoded** — both space forms (`+` and `%20`) and both hex cases
-  (`%C3%A4` and `%c3%a4`), plus the query- and path-component variants.
-- **JSON-string-escaped** — with and without HTML escaping (`&` literal vs.
-  `&`, same for `<`, `>`), and non-ASCII both as literal UTF-8 and as
-  `\uXXXX` (the `ensure_ascii` form httpbin and Python's `json.dumps` emit), in
-  lower- and upper-case hex.
-- **HTML entities** — named (`&amp;`, `&quot;`, `&#39;`) and numeric (`&#34;`),
-  for a value echoed into an HTML `value="..."` attribute.
-- **Base64** — standard and URL-safe, padded and unpadded.
-- **Nested** — each of the above wrapped in up to two further JSON-string-escape
-  layers. This catches the httpbin `data` field, where the raw request body is
-  JSON-escaped a second time, so the value ends up **double**-escaped (the value
-  was escaped once into the request body, then the whole body escaped again into
-  the `data` string). Two layers also cover a body that itself embeds a JSON
-  document reflected once more.
+Masking is **structural**, not a list of encoded strings. Per encoding family,
+every character of the value may independently appear in any of that family's
+legal spellings, expressed as a linear RE2 regexp (no backtracking) with one
+small alternation per character:
 
-Forms that collapse to an already-seen string (Base64 and URL-escaped forms have
-no JSON metacharacters, so wrapping them changes nothing) are dropped, so a
-value without special characters produces only a handful of patterns.
+- **URL** — each byte literal or `%XX` in either hex case; a space also as `+`;
+  the UTF-8 bytes of a non-ASCII rune, and, where it fits in a byte, its Latin-1
+  form (`%F6`, or the raw `0xF6` byte for a legacy-charset response).
+- **JSON string** — each character literal, a short escape (`\"` `\\` `\/` `\n`
+  …) or `\uXXXX` in either hex case (surrogate pairs for astral runes).
+- **HTML** — each character literal, a named entity (`&amp;` `&quot;` `&apos;`
+  `&lt;` `&gt;` and the common Latin-1 names like `&ouml;`), a decimal entity
+  with leading zeros (`&#039;`), or a hex entity (`&#x27;`, `&#X27;`) with
+  leading zeros.
+
+Because each character varies independently, mixed forms (e.g. `%C3%b6`, a
+half-escaped JSON string) and the quirks of every framework (PHP `json_encode`'s
+`\/`, `.NET`'s `+`, PHP `htmlspecialchars`' `&#039;`, `encodeURIComponent`
+leaving `!~*'()`, Java's `%7E`, Python `quote` leaving `/`, …) are covered by
+construction — none is enumerated.
+
+Layers compose: a value URL-encoded then reflected inside JSON, the httpbin
+`data` field (the request body JSON-escaped a second time, so the value is
+**double**-escaped), a value in an HTML attribute inside JSON, double
+URL-encoding (`%2526`), and JSON nested up to four layers deep. Inner layers use
+the deterministic encodings matchlock or a serializer produce; the outermost,
+server-controlled layer gets the full per-character freedom above. Base64 of the
+value (standard and URL-safe alphabets, padded or not, at all three byte
+alignments) is matched too, so it is caught inside a larger Base64 blob such as
+`base64("user:secret")`.
+
+A short value would match unrelated bytes and corrupt responses, so an inline
+body-replacement value must be at least 4 bytes (`ErrInvalidConfig`); a
+high-entropy value well above that is strongly recommended. File-backed values
+are read at runtime and not checked at config time — the same floor applies by
+convention.
+
+**Cost:** the matcher is compiled once per secret value and cached. A first-byte
+prefilter skips positions that cannot start a match, so masking a typical
+HTML/JSON response runs at roughly 0.8–1.2 GB/s; a pathological body that is
+almost entirely pattern-starter bytes (`&`, `%`, `\`) is the worst case at about
+20 MB/s. The streaming reader holds back a window the length of the longest
+possible match so a value spanning a read boundary is still caught.
 
 To make masking reliable the proxy, on requests to these hosts, forces
 `Accept-Encoding: identity` and strips `Sec-WebSocket-Extensions` (so WebSocket
@@ -256,26 +283,37 @@ frames stay uncompressed). Handling by response shape:
   payload that is not contiguous cleartext is not guaranteed to be masked. The
   guest never holds the real value, so a leak still requires the server to
   reflect the credential in a frame.
+- **Trailers:** masked once the body is drained (their values are only populated
+  then). Headers (including `1xx` informational responses, which carry no body)
+  go through the same header masking.
 
-#### What pattern masking cannot catch
+Other response-to-guest paths were checked for masking gaps: the proxy speaks
+HTTP/1.1 to the upstream and to the guest, so there is **no HTTP/2 server push**
+to the guest. The proxy's own error pages (a blocked/denied request) quote only
+the method, host, path and secret **name** — never the request body or the real
+value, which is why a 403 cannot leak the credential.
 
-Masking is a search for known encodings of the value, so some reflections stay
-out of reach. Be aware of these residual risks (the request-side fail-closed
+#### What structural masking cannot catch
+
+Each encoding family is covered in full, but masking is still a search over the
+bytes, so some reflections stay out of reach. The request-side fail-closed
 behaviour is the backstop — the guest only ever holds the placeholder, so a leak
-always requires the server to reflect the real value in a shape not listed
-above):
+always requires the server to reflect the real value in a shape below:
 
-- **Deeper nesting** than two JSON-escape layers (a body embedding a body
-  embedding a body, reflected again).
-- **Values the server transforms**: a hash, a truncation, a case change, a
-  re-chunked Base64, a re-serialisation that reorders or pretty-prints — the
-  bytes no longer match any precomputed form.
-- **Binary / opaque formats**: protobuf, a compressed field inside an otherwise
-  identity response, an image or PDF the value was rendered into.
-- **Split reflections**: a value broken across non-contiguous bytes (e.g. two
-  WebSocket frames, or interleaved with markup) is not a contiguous match.
+- **Deeper than four JSON layers / exotic cross-family nesting** beyond the
+  compositions listed above.
+- **Values the server transforms**: a hash, HMAC, encryption, a truncation, a
+  case change, or compression applied *inside* the body — the bytes no longer
+  derive from the value by a reversible per-character encoding.
+- **Binary / opaque formats**: protobuf, an image or PDF the value was rendered
+  into, a gzip member nested inside an otherwise identity response.
+- **Split reflections**: a value broken across non-contiguous bytes (two
+  WebSocket frames, or interleaved with markup).
+- **Mixed inner spellings in a deep nest**: inner layers assume a deterministic
+  serializer; a server that varies spelling at an *inner* layer (not the
+  outermost) of a 3+ deep nest may slip a form through.
 
-These are inherent to a byte-pattern masker. The design leans on them being
+These are inherent to masking reflected bytes. The design leans on them being
 unusual for a login flow and on the value never being in the VM to begin with.
 
 Audit records keep the placeholder, never the real value: the request body is

@@ -179,13 +179,25 @@ func ParseBodyTarget(entry string) (string, *regexp.Regexp, error) {
 	return method, re, nil
 }
 
-// ValidateSecretBodyTargets checks every ReplaceInBody entry of every secret.
+// MinBodySecretValueLen is the shortest inline value a body-replacement secret
+// may have. Response masking searches for the value in many encodings; a very
+// short value would match unrelated bytes and corrupt responses, so a floor is
+// enforced. High-entropy values well above this are strongly recommended. A
+// file-backed value is read at request time and cannot be checked here; the same
+// floor applies by convention (see docs/network-interception.md).
+const MinBodySecretValueLen = 4
+
+// ValidateSecretBodyTargets checks every ReplaceInBody entry of every secret and
+// enforces a minimum length on inline body-secret values.
 func ValidateSecretBodyTargets(secrets map[string]Secret) error {
 	for name, secret := range secrets {
 		for _, entry := range secret.ReplaceInBody {
 			if _, _, err := ParseBodyTarget(entry); err != nil {
 				return errx.With(ErrInvalidConfig, ": secret %q: %v", name, err)
 			}
+		}
+		if len(secret.ReplaceInBody) > 0 && secret.ValueFile == "" && secret.Value != "" && len([]byte(secret.Value)) < MinBodySecretValueLen {
+			return errx.With(ErrInvalidConfig, ": secret %q: replace_in_body requires an inline value of at least %d bytes (response masking of a shorter value would corrupt unrelated bytes)", name, MinBodySecretValueLen)
 		}
 	}
 	return nil
