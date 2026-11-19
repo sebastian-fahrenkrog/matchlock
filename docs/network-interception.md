@@ -211,7 +211,8 @@ behaviour does not break).
 Configure it with:
 
 - CLI: `--secret-body-target 'NAME=METHOD PATH-REGEX'` (repeatable), e.g.
-  `--secret GUESTOO_PW=s3cr3t@app.guestoo.de --secret-body-target 'GUESTOO_PW=POST /auth'`
+  `--secret GUESTOO_PW=s3cr3t-pass@app.guestoo.de --secret-body-target 'GUESTOO_PW=POST /auth'`
+  (the value must be at least 8 bytes, see below)
 - `--secret-file` / config JSON: a `"replace_in_body": ["POST /auth"]` array on the secret.
 - Go SDK: `AddSecretWithBodyReplacement("GUESTOO_PW", value, []string{"POST /auth"}, "app.guestoo.de")`.
 
@@ -223,18 +224,24 @@ response reaches the VM, in response headers, body and trailers.
 
 Masking is **structural**, not a list of encoded strings. Per encoding family,
 every character of the value may independently appear in any of that family's
-legal spellings, expressed as a linear RE2 regexp (no backtracking) with one
-small alternation per character:
+legal spellings. That is one small alternation per character; all forms together
+are compiled into a single byte automaton and run as a DFA (one table lookup per
+response byte, no backtracking):
 
 - **URL** — each byte literal or `%XX` in either hex case; a space also as `+`;
   the UTF-8 bytes of a non-ASCII rune, and, where it fits in a byte, its Latin-1
   form (`%F6`, or the raw `0xF6` byte for a legacy-charset response).
 - **JSON string** — each character literal, a short escape (`\"` `\\` `\/` `\n`
   …) or `\uXXXX` in either hex case (surrogate pairs for astral runes).
-- **HTML** — each character literal, a named entity (`&amp;` `&quot;` `&apos;`
-  `&lt;` `&gt;` and the common Latin-1 names like `&ouml;`), a decimal entity
-  with leading zeros (`&#039;`), or a hex entity (`&#x27;`, `&#X27;`) with
-  leading zeros.
+- **HTML** — each character literal, a named entity, a decimal entity with
+  leading zeros (`&#039;`), or a hex entity (`&#x27;`, `&#X27;`) with leading
+  zeros. Named entities cover every HTML5 name of the ASCII punctuation
+  characters (`&amp;` `&quot;` `&apos;` `&lt;` `&gt;`, and what PHP's
+  `htmlentities` writes with `ENT_HTML5`: `&equals;` `&plus;` `&percnt;` `&sol;`
+  `&bsol;` `&excl;` `&ast;` `&lpar;` `&lbrack;` `&rsqb;` …), the whole Latin-1
+  block (`&ouml;` `&szlig;` `&half;` …) and common typographic characters
+  (`&euro;` `&ndash;` `&rsquo;` …), including aliases. Other runes are matched in
+  their numeric forms.
 
 Because each character varies independently, mixed forms (e.g. `%C3%b6`, a
 half-escaped JSON string) and the quirks of every framework (PHP `json_encode`'s
@@ -242,52 +249,83 @@ half-escaped JSON string) and the quirks of every framework (PHP `json_encode`'s
 leaving `!~*'()`, Java's `%7E`, Python `quote` leaving `/`, …) are covered by
 construction — none is enumerated.
 
-Layers compose: a value URL-encoded then reflected inside JSON, the httpbin
-`data` field (the request body JSON-escaped a second time, so the value is
-**double**-escaped), a value in an HTML attribute inside JSON, double
-URL-encoding (`%2526`), and JSON nested up to **four** layers deep. For nesting,
-each inner layer applies one of a few canonical serializers — non-ASCII kept
-literal (Go) or as `\uXXXX` (Python/PHP `ensure_ascii`), HTML-escaped (Go/.NET),
-and `/` as `\/` (PHP) — and the outermost, server-controlled layer gets the full
-per-character freedom above. So Python `ensure_ascii` and PHP `\/` are caught at
-every depth, not only at depth 2. Base64 of the value **and of its JSON/URL
-forms** (standard and URL-safe alphabets, padded or not, at all three byte
-alignments) is matched, so it is caught inside a larger Base64 blob such as
-`base64("user:secret")`; the two boundary characters that share bits with the
-neighbouring bytes are matched as a character class and masked too, so no partial
-value bits leak.
+Layers compose, with per-character freedom in **both** layers: a value
+URL-encoded then reflected inside JSON, an HTML-escaped value inside JSON, JSON
+inside an HTML attribute, a URL inside HTML, double URL-encoding (`%2526`), JSON
+URL-encoded into a query string or cookie, and JSON nested up to **four** layers
+deep (the httpbin `data` field is depth 2: the request body JSON-escaped a second
+time).
+
+Nested JSON does not depend on a list of known serializers. Every inner layer is
+"whatever a JSON serializer can emit", chosen independently per character and per
+layer: `/` literal or `\/`, non-ASCII literal or `\uXXXX`, any punctuation
+character literal or `\u00XX` (the HTML-safe modes of Go, .NET, Gson, Jinja and
+PHP's `JSON_HEX_*`), `"` as `\"` or `\u0022`, either hex case. So every
+combination of those switches is covered at every depth — PHP's
+`JSON_UNESCAPED_UNICODE` (`\/` together with literal non-ASCII), Python
+`ensure_ascii`, .NET, layers produced by different serializers — without one
+pattern per combination. What an inner layer leaves out is what no serializer
+does (a backslash is always `\\`, a letter or digit is never escaped); the
+outermost, server-controlled layer has the full freedom of the list above.
+
+Base64 of the value **and of its JSON/URL forms** (standard and URL-safe
+alphabets, padded or not, at all three byte alignments) is matched, so it is
+caught inside a larger Base64 blob such as `base64("user:secret")`. The two
+boundary characters that share bits with the neighbouring bytes are part of the
+match and masked too, so no partial value bits leak. Buffered and streamed
+responses are masked by the same scanner and come out byte-identical.
 
 A short value would match unrelated bytes and corrupt responses, so a
-body-replacement value must be at least 8 bytes. Inline values are rejected at
-config time (`ErrInvalidConfig`); a file-backed value (read at request time) is
-refused at substitution time (`ErrBodyReplace`, so the real value never leaves),
-so the floor holds for every source. A high-entropy value well above 8 bytes is
-recommended: 8 bytes of base64-like entropy keeps the expected false matches in
-1 MiB of random text below ~10⁻⁶ (a 3-byte value hit ~4 times in 1 MiB in
-testing).
+body-replacement value must be at least 8 **bytes** — bytes of the value as
+stored (UTF-8), not characters: `wörd-ab` is 7 characters but 8 bytes and is
+accepted, `abcdefg` is not. Inline values are rejected at config time
+(`ErrInvalidConfig`), and so is a file-backed value (`value_file`,
+`--secret-from-file`) whose file can be read at start. A file that only appears
+or changes later is checked when it is used: the substitution is refused
+(`ErrBodyReplace`, so the real value never leaves). The floor therefore holds for
+every source. A high-entropy value well above 8 bytes is recommended: 8 bytes of
+base64-like entropy keeps the expected false matches in 1 MiB of random text
+below ~10⁻⁶ (a 3-byte value hit ~4 times in 1 MiB in testing).
 
-**Cost:** the matcher is compiled once per secret value and cached. A first-byte
-prefilter skips positions that cannot start a match, and the streaming reader
-scans only newly arrived bytes (plus the unresolved tail), not the whole
-hold-back window on every read, so small reads no longer re-scan and the cost
-stays linear in the body size. Numbers below are from the in-repo
-`BenchmarkMask*` benchmarks run on the development sandbox (ARM Linux, Go 1.27);
-the production Mac differs, so re-run them there to confirm — run
-`go test -run '^$' -bench BenchmarkMask -benchmem ./pkg/policy/`:
+**Cost:** the automaton is built once per secret value (1–4 ms) and cached. Its
+DFA tables are built lazily, only for the states a response actually reaches, and
+reused by later responses; a table that outgrows 8 MiB is dropped and rebuilt, so
+a hostile body cannot exhaust memory. The cost per byte does not depend on the
+content. Measured with the in-repo benchmarks on an Apple M4 Pro (macOS 26.5,
+Go 1.25.5), time per **10 MiB**
+(`go test -run '^$' -bench BenchmarkMask -benchtime 3x ./pkg/policy/`):
 
-- buffered 1 MiB: realistic HTML ~127 MB/s, realistic JSON ~131 MB/s, a mixed
-  adversarial body (`&amp; %20 ä abc/def …`) ~21 MB/s;
-- streamed 1 MiB of HTML: ~47 MB/s at 1-byte reads, ~100 MB/s at 16-byte reads,
-  ~116 MB/s at 4 KiB reads;
-- the pathological worst case — a body made only of the value's own characters,
-  or only of pattern-starter bytes (`&`, `%`, `\`) — is bounded at ~1–2.5 MB/s
-  (every byte is a prefilter candidate, so the regexp runs at every position; it
-  is linear, not minutes-per-MiB). Before this change the streaming path
-  re-scanned the whole retained window on every read; the native Mac review
-  measured that at 188–582 s for 10 MiB at 1-byte reads (~0.02–0.05 MB/s).
+| body | buffered | streamed, 4 KiB reads | streamed, 1-byte reads |
+|---|---|---|---|
+| realistic HTML / JSON | 0.02 s | 0.02 s | 0.18 s |
+| random printable ASCII / random Base64 | 0.03 s | 0.05 s | 0.21 s |
+| only `&`, `%`, `\` (repeated or random) | 0.02 s | 0.04 s | 0.26 s |
+| the value itself repeated (every hit masked) | 0.04 s | 0.04 s | 0.18 s |
+| the value minus its last character, repeated (raw or URL-encoded) | 0.02 s | 0.03 s | 0.16 s |
 
-The streaming reader holds back a window the length of the longest possible match
-so a value spanning a read boundary is still caught.
+That is 250–500 MB/s buffered and with 4 KiB reads, 40–70 MB/s at 1-byte reads
+(the per-`Read` overhead dominates there). Values of 64 printable or 64 special
+characters measure the same. The first response through a fresh matcher also
+pays for building the tables: 3–11 ms for 1 MiB. Before the DFA, the bodies made
+of pattern-starter bytes took 9–14 s per 10 MiB (the regexp engine ran at every
+candidate position).
+
+The streaming reader holds back only what can still turn into a match: the
+longest suffix of the data that is the beginning of some form of the value (the
+live state of the automaton). There is no fixed window and no timeout — a timeout
+that released held bytes unchecked would let a value through across a pause.
+Consequences:
+
+- An event or chunk that does not end in the beginning of a value is passed on at
+  once and in full. SSE events end in a blank line, so they are never held.
+- A chunk that ends in a real beginning (`…pw=Abcd12` for the value
+  `Abcd1234efgh`, or `%41bc`) is held from that beginning on until the next bytes
+  decide; everything before it is released.
+- A chunk whose last byte could be the Base64 boundary character in front of the
+  value (roughly a third of the letters and digits, depending on the value) holds
+  back that one byte until the next byte arrives or the stream ends. This is the
+  price of masking the boundary character identically in a stream and in a
+  buffered body.
 
 To make masking reliable the proxy, on requests to these hosts, forces
 `Accept-Encoding: identity` and strips `Sec-WebSocket-Extensions` (so WebSocket
@@ -296,8 +334,8 @@ frames stay uncompressed). Handling by response shape:
 - **Buffered, identity/gzip:** fully masked (gzip is decoded first, then the
   `Content-Encoding` is dropped).
 - **Streamed / SSE / chunked / unknown-length:** masked on the fly by a reader
-  that holds back a short boundary window, so a value spanning a chunk boundary
-  is still caught; the stream keeps flowing.
+  that holds back only a live beginning of the value (see above), so a value
+  spanning a chunk boundary is still caught and the stream keeps flowing.
 - **Any other content coding** (e.g. brotli) that survives the forced identity
   is refused (`ErrResponseMask`) rather than passed through unmasked — the safe
   side.
@@ -333,11 +371,13 @@ always requires the server to reflect the real value in a shape below:
   into, a gzip member nested inside an otherwise identity response.
 - **Split reflections**: a value broken across non-contiguous bytes (two
   WebSocket frames, or interleaved with markup).
-- **Inconsistent inner spellings in a deep nest**: each inner layer of a nest is
-  assumed to use one consistent serializer (the common cases — all Go, all
-  Python `ensure_ascii`, all PHP — are covered); a 3+ deep nest that mixes
-  *different* serializers between inner layers, or nests more than four deep, may
-  slip a form through.
+- **An inner JSON layer no serializer would write**: inside a nest (depth 2 to
+  4) a letter or digit spelled as `\u0061`, or a backslash as `\u005c`, is not
+  matched; at depth 1 both are. Nests more than four deep are not matched.
+- **Base64 of an unusual encoded form**: Base64 needs concrete bytes, so it is
+  searched for the raw value and a fixed set of its forms (JSON as Go, Python and
+  PHP write it, URL as Go's query and path escaping write it). Base64 of, say,
+  an HTML-escaped value is matched only where that form equals one of these.
 
 These are inherent to masking reflected bytes. The design leans on them being
 unusual for a login flow and on the value never being in the VM to begin with.

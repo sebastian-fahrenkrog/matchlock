@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
-	"html"
 	"io"
 	"mime"
 	"net/http"
@@ -254,8 +253,8 @@ func jsonEscapeInner(s string) string {
 // \uXXXX escape (surrogate pairs for astral runes), turning the literal-UTF-8
 // form into the "ensure_ascii" form that httpbin, Python's json.dumps and many
 // other servers emit (lower-case hex, which is their default). Used only to
-// build a canonical inner encoding; the full structural matcher handles hex case
-// and the HTML-escaped variants itself.
+// build the canonical forms whose Base64 is searched for; the structural matcher
+// handles hex case and the HTML-escaped variants itself.
 func asciiFold(s string, upper bool) string {
 	hasNonASCII := false
 	for _, r := range s {
@@ -295,26 +294,6 @@ func asciiFold(s string, upper bool) string {
 		writeU(uint16(r))
 	}
 	return b.String()
-}
-
-// htmlEscapeNamed encodes the HTML metacharacters with named entities (the form
-// a templating engine typically writes a reflected value into an attribute as).
-var htmlNamedReplacer = strings.NewReplacer(
-	"&", "&amp;",
-	"<", "&lt;",
-	">", "&gt;",
-	`"`, "&quot;",
-	"'", "&#39;",
-)
-
-func htmlEscapeNamed(s string) string {
-	return htmlNamedReplacer.Replace(s)
-}
-
-// htmlStd mirrors html.EscapeString (&#34;/&#39; for quotes), a second common
-// canonical HTML encoding.
-func htmlStd(s string) string {
-	return html.EscapeString(s)
 }
 
 // multiCloseReader pairs a reader with the closers that must run when the body

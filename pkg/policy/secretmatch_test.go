@@ -377,18 +377,34 @@ func TestSecretMatcher_Base64OfEncodedForms(t *testing.T) {
 	}
 }
 
+// A Base64 blob of prefix+value: every character that carries a value bit is
+// masked -- including the boundary character shared with the prefix -- and
+// every other character is kept. The expected output is exact, and the same
+// buffered and streamed, with the blob at the very start of the body (where a
+// stream reader once let the boundary character go) and embedded in text.
 func TestSecretMatcher_Base64BoundaryMasked(t *testing.T) {
 	value := `p&ss wörd"x`
 	e, ph := bodySecretEngine(t, value, "POST /post")
 	m := e.valueMatcher(value, ph)
 	require.NotNil(t, m)
-	for _, prefix := range []string{"user:", "u:", "abc", ""} {
-		blob := base64.StdEncoding.EncodeToString([]byte(prefix + value))
-		out := string(m.maskAll([]byte("<<" + blob + ">>")))
-		firstValChar := (8 * len(prefix)) / 6 // first base64 char carrying any value bit
-		valueRegion := blob[firstValChar:]
-		assert.NotContainsf(t, out, valueRegion, "value region (incl. boundary char) must be masked, prefix=%q blob=%q out=%q", prefix, blob, out)
-		assert.Contains(t, out, ph)
+	for _, prefix := range []string{"", ":", "u:", "abc", "use:", "user:", "users:"} {
+		for _, suffix := range []string{"", "Z", "ZZ"} {
+			for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.RawURLEncoding} {
+				blob := enc.EncodeToString([]byte(prefix + value + suffix))
+				firstValChar := (8 * len(prefix)) / 6                // first char carrying a value bit
+				afterValChar := (8*(len(prefix)+len(value)) + 5) / 6 // first char carrying none
+				want := blob[:firstValChar] + ph + blob[afterValChar:]
+				msg := fmt.Sprintf("prefix=%q suffix=%q blob=%q", prefix, suffix, blob)
+				assert.Equal(t, want, string(m.maskAll([]byte(blob))), "buffered, "+msg)
+				assert.Equal(t, "<<"+want+">>", string(m.maskAll([]byte("<<"+blob+">>"))), "buffered embedded, "+msg)
+				for _, size := range []int{1, 16, 4096} {
+					r := chainMaskingReaders(&chunkReader{data: []byte(blob), size: size}, []*secretMatcher{m}, nil)
+					got, err := io.ReadAll(r)
+					require.NoError(t, err)
+					assert.Equalf(t, want, string(got), "stream read=%d, %s", size, msg)
+				}
+			}
+		}
 	}
 }
 

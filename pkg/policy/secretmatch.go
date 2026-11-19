@@ -1,14 +1,13 @@
 package policy
 
 import (
-	"bytes"
 	"encoding/base64"
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -16,25 +15,26 @@ import (
 // This file builds a *structural* matcher for a secret value, rather than
 // enumerating every encoded string a server might reflect it as. The idea:
 // within one encoding family, each character of the value may independently
-// appear in any of that family's legal spellings. A regexp (RE2, linear, no
-// backtracking) expresses that per character as a small alternation and
-// concatenates them, so mixed forms (e.g. %C3%b6, half-escaped JSON) and every
-// framework's quirks are covered without listing any of them.
+// appear in any of that family's legal spellings. That is written down as a
+// small tree (one alternation per character, concatenated), so mixed forms
+// (e.g. %C3%b6, half-escaped JSON) and every framework's quirks are covered
+// without listing any of them.
 //
 // Layering (a URL-encoded value reflected inside JSON, the httpbin "data" field
 // where the body is JSON-escaped a second time, double URL-encoding, ...) is
-// handled by composing a *canonical* inner encoding with a *full* structural
-// outer layer. The inner layers are what we (or a deterministic serializer)
-// produced, so a few canonical forms suffice; only the outermost, server-
-// controlled layer needs full per-character freedom. This keeps the regexp
-// small (its size is the per-byte cost of RE2), which deep full-freedom nesting
-// would not.
+// handled by applying one family's encoder to the tree of another. The outermost
+// layer always gets the family's full spelling freedom. Inner JSON layers use
+// jsonSerializerRune: still one independent choice per character, but limited to
+// what a serializer can emit (it never spells a letter as \u0061), which keeps
+// four layers of nesting from multiplying out.
+//
+// The tree is compiled to a byte automaton and run as a lazy DFA (secretdfa.go).
 
 const (
 	// maxEntityZeros bounds the leading zeros accepted in an HTML numeric entity
-	// (&#065;). Unbounded leading zeros would make the match length (and thus the
-	// streaming hold-back window) unbounded, and every extra bound widens the
-	// compiled program; real encoders emit at most one or two (&#039;).
+	// (&#065;). Unbounded leading zeros would make the longest possible match
+	// unbounded, and every extra one widens the automaton; real encoders emit at
+	// most one or two (&#039;).
 	maxEntityZeros = 2
 	// minLiteralPattern drops literal byte patterns (raw Latin-1, Base64 infixes)
 	// shorter than this, which would false-match too easily.
@@ -54,12 +54,14 @@ const (
 	nSeq                   // concatenation of kids
 	nAlt                   // alternation of kids
 	nStar                  // kids[0] repeated lo..hi times
+	nBytes                 // exactly the bytes raw (need not be valid UTF-8)
 )
 
 type mnode struct {
 	kind   nodeKind
 	kids   []*mnode
 	set    []rune
+	raw    []byte
 	lo, hi int
 }
 
@@ -70,6 +72,7 @@ func malt(kids ...*mnode) *mnode { return &mnode{kind: nAlt, kids: kids} }
 func mstar(lo, hi int, k *mnode) *mnode {
 	return &mnode{kind: nStar, lo: lo, hi: hi, kids: []*mnode{k}}
 }
+func mbytes(raw []byte) *mnode { return &mnode{kind: nBytes, raw: raw} }
 
 // litString turns a fixed ASCII string into a seq of literals.
 func litString(s string) *mnode {
@@ -78,84 +81,6 @@ func litString(s string) *mnode {
 		kids = append(kids, mlit(r))
 	}
 	return mseq(kids...)
-}
-
-func classEscape(r rune) string {
-	switch r {
-	case '\\', ']', '^', '-':
-		return "\\" + string(r)
-	}
-	return string(r)
-}
-
-func (n *mnode) writeRegex(b *strings.Builder) {
-	switch n.kind {
-	case nChars:
-		if len(n.set) == 1 {
-			b.WriteString(regexp.QuoteMeta(string(n.set[0])))
-			return
-		}
-		b.WriteByte('[')
-		for _, r := range n.set {
-			b.WriteString(classEscape(r))
-		}
-		b.WriteByte(']')
-	case nSeq:
-		for _, k := range n.kids {
-			k.writeRegex(b)
-		}
-	case nAlt:
-		b.WriteString("(?:")
-		for i, k := range n.kids {
-			if i > 0 {
-				b.WriteByte('|')
-			}
-			k.writeRegex(b)
-		}
-		b.WriteByte(')')
-	case nStar:
-		b.WriteString("(?:")
-		n.kids[0].writeRegex(b)
-		b.WriteString("){")
-		b.WriteString(strconv.Itoa(n.lo))
-		b.WriteByte(',')
-		b.WriteString(strconv.Itoa(n.hi))
-		b.WriteByte('}')
-	}
-}
-
-// addFirstBytes records every byte a match of n can begin with, returning
-// whether n can match the empty string (so a following node also contributes
-// leading bytes). Used to build a cheap prefilter: a position whose byte is not
-// a possible first byte cannot start a match and is skipped without running the
-// regex.
-func (n *mnode) addFirstBytes(set *[256]bool) (nullable bool) {
-	switch n.kind {
-	case nChars:
-		for _, r := range n.set {
-			set[[]byte(string(r))[0]] = true
-		}
-		return false
-	case nSeq:
-		for _, k := range n.kids {
-			if !k.addFirstBytes(set) {
-				return false
-			}
-		}
-		return true
-	case nAlt:
-		nullable := false
-		for _, k := range n.kids {
-			if k.addFirstBytes(set) {
-				nullable = true
-			}
-		}
-		return nullable
-	case nStar:
-		n.kids[0].addFirstBytes(set)
-		return n.lo == 0
-	}
-	return false
 }
 
 func (n *mnode) maxBytes() int {
@@ -187,6 +112,8 @@ func (n *mnode) maxBytes() int {
 		return m
 	case nStar:
 		return n.hi * n.kids[0].maxBytes()
+	case nBytes:
+		return len(n.raw)
 	}
 	return 0
 }
@@ -250,10 +177,6 @@ func percentByte(b byte) *mnode {
 // urlEncodeRune: a byte literal-or-%XX (any hex case); space may also be '+';
 // non-ASCII as all-bytes-percent over the UTF-8 form, as a literal rune, or as a
 // single Latin-1 %XX when representable.
-// Alternatives are ordered encoded-forms first, literal last: with leftmost-
-// first matching this makes the matcher prefer the longer encoded spelling when
-// the bytes allow it (e.g. a trailing "&" written as "&#x26;"), so no tail of an
-// encoding is left behind, without the cost of POSIX longest-match.
 func urlEncodeRune(r rune) *mnode {
 	if r < 0x80 {
 		b := byte(r)
@@ -307,16 +230,35 @@ func jsonEncodeRune(r rune) *mnode {
 	return malt(alts...)
 }
 
-// htmlNamedEntities maps a rune to its common named HTML entity (without the
-// surrounding & and ;). Covers the HTML metacharacters plus the Latin-1 letters
-// a reflected password realistically contains.
-var htmlNamedEntities = map[rune]string{
-	'&': "amp", '<': "lt", '>': "gt", '"': "quot", '\'': "apos",
-	' ': "nbsp",
-	'ä': "auml", 'ö': "ouml", 'ü': "uuml",
-	'Ä': "Auml", 'Ö': "Ouml", 'Ü': "Uuml",
-	'ß': "szlig", 'é': "eacute", 'è': "egrave", 'à': "agrave",
-	'ç': "ccedil", 'ñ': "ntilde",
+// jsonSerializerRune is the spelling freedom of a JSON *serializer*, used for
+// the inner layers of nested JSON. The switches serializers differ in are all
+// open, independently for every character: `/` literal or `\/` (PHP), non-ASCII
+// literal or \uXXXX (ensure_ascii, PHP default), punctuation literal or \u00XX
+// (Go/.NET/Gson/Jinja HTML-safe modes, PHP JSON_HEX_*), either hex case. What no
+// serializer does is left out -- a backslash is always `\\`, a letter or digit is
+// never escaped -- and that is what keeps nesting small: one more layer only
+// doubles the backslashes instead of multiplying every character's spellings.
+func jsonSerializerRune(r rune) *mnode {
+	switch {
+	case r == '\\':
+		return litString(`\\`)
+	case r == ' ', r >= '0' && r <= '9', r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z':
+		return mlit(r)
+	}
+	var alts []*mnode
+	if esc, ok := jsonShortEscape[r]; ok {
+		alts = append(alts, mseq(mlit('\\'), mlit(esc)))
+	}
+	if r <= 0xFFFF {
+		alts = append(alts, jsonUEscape(uint16(r)))
+	} else {
+		r1, r2 := utf16.EncodeRune(r)
+		alts = append(alts, mseq(jsonUEscape(uint16(r1)), jsonUEscape(uint16(r2))))
+	}
+	if r != '"' && r >= 0x20 {
+		alts = append(alts, mlit(r))
+	}
+	return malt(alts...)
 }
 
 func hexDigitsAnyCase(s string) *mnode {
@@ -336,23 +278,25 @@ func hexDigitsAnyCase(s string) *mnode {
 	return mseq(kids...)
 }
 
-// htmlEncodeRune: literal, named entity (if any), decimal &#..; or hex &#x..;,
-// each numeric form with 0..maxEntityZeros leading zeros and any hex case.
+// htmlEncodeRune: literal, named entity (every HTML5 name the rune has in
+// htmlNamedEntities), decimal &#..; or hex &#x..;, each numeric form with
+// 0..maxEntityZeros leading zeros and any hex case.
 func htmlEncodeRune(r rune) *mnode {
 	var alts []*mnode
-	if name, ok := htmlNamedEntities[r]; ok {
+	for _, name := range htmlNamedEntities[r] {
 		alts = append(alts, mseq(mlit('&'), litString(name), mlit(';')))
 	}
 	dec := strconv.FormatInt(int64(r), 10)
 	alts = append(alts, mseq(mlit('&'), mlit('#'), mstar(0, maxEntityZeros, mlit('0')), litString(dec), mlit(';')))
 	hex := strconv.FormatInt(int64(r), 16)
 	alts = append(alts, mseq(mlit('&'), mlit('#'), mchars('x', 'X'), mstar(0, maxEntityZeros, mlit('0')), hexDigitsAnyCase(hex), mlit(';')))
-	alts = append(alts, mlit(r)) // literal last
+	alts = append(alts, mlit(r))
 	return malt(alts...)
 }
 
 // ---------------------------------------------------------------------------
-// Canonical inner encodings (concrete strings, a small set) for layering.
+// Canonical encodings (concrete strings, a small set): the forms whose Base64
+// is searched for. Base64 needs concrete bytes, so this is a list.
 // ---------------------------------------------------------------------------
 
 func dedupStrings(in []string) []string {
@@ -386,10 +330,6 @@ func jsonCanon(v string) []string {
 	})
 }
 
-func htmlCanon(v string) []string {
-	return dedupStrings([]string{htmlEscapeNamed(v), htmlStd(v)})
-}
-
 // ---------------------------------------------------------------------------
 // Base64 (requirement 2): find the value's Base64 at every 3-byte alignment, in
 // the standard and URL-safe alphabets, so it is caught inside a larger encoded
@@ -405,6 +345,31 @@ type base64Pattern struct {
 	tail    [256]bool
 	hasLead bool
 	hasTail bool
+}
+
+// node is the pattern as a tree: middle [tail]?, and with a leading boundary
+// character [lead] middle [tail]? as a separate branch. The lead is not written
+// as an optional prefix of one branch on purpose: after consuming it the
+// automaton would be in the very state it starts in, and "a match began one byte
+// ago" would look like "nothing is pending" (see nfaProg.startIsolated).
+func (p *base64Pattern) node() *mnode {
+	class := func(set *[256]bool) *mnode {
+		var rs []rune
+		for b, ok := range set {
+			if ok {
+				rs = append(rs, rune(b))
+			}
+		}
+		return mchars(rs...)
+	}
+	body := []*mnode{mbytes(p.middle)}
+	if p.hasTail {
+		body = append(body, mstar(0, 1, class(&p.tail)))
+	}
+	if !p.hasLead {
+		return mseq(body...)
+	}
+	return malt(mseq(append([]*mnode{class(&p.lead)}, body...)...), mseq(body...))
 }
 
 const (
@@ -482,8 +447,8 @@ func computeBase64Pattern(v []byte, alpha string, enc *base64.Encoding, a int) (
 
 // latin1Bytes returns the value's raw single-byte-per-rune form when every rune
 // fits in a byte and at least one is non-ASCII (a response served in a legacy
-// 8-bit charset). Those bytes are not valid UTF-8, so regexp cannot target them;
-// they are matched as a literal instead.
+// 8-bit charset). Those bytes are not valid UTF-8, so no rune of the tree stands
+// for them; they are matched as a byte literal instead.
 func latin1Bytes(value string) ([]byte, bool) {
 	hasHigh := false
 	b := make([]byte, 0, len(value))
@@ -507,14 +472,21 @@ func latin1Bytes(value string) ([]byte, bool) {
 // ---------------------------------------------------------------------------
 
 type secretMatcher struct {
-	re          *regexp.Regexp  // anchored (\A...), leftmost-longest, run at candidates
-	firstByte   [256]bool       // possible first bytes of any match (prefilter)
-	literals    [][]byte        // raw byte patterns regexp cannot target (Latin-1)
-	b64         []base64Pattern // Base64 of the value and its encoded forms
+	prog        *nfaProg
 	placeholder []byte
-	maxLen      int
-	reSize      int // compiled-pattern length, for diagnostics/tests
+	maxLen      int // longest possible match in bytes
+	b64Patterns int // Base64 patterns in the automaton, for diagnostics/tests
+	caches      sync.Pool
 }
+
+func (m *secretMatcher) getCache() *matchCache {
+	if c, ok := m.caches.Get().(*matchCache); ok {
+		return c
+	}
+	return newMatchCache(m.prog)
+}
+
+func (m *secretMatcher) putCache(c *matchCache) { m.caches.Put(c) }
 
 // valueMatcher returns the cached compiled matcher for (value, placeholder),
 // building it once. Guarded by maskMu so it is safe to fill while e.mu is held
@@ -531,85 +503,45 @@ func (e *Engine) valueMatcher(value, placeholder string) *secretMatcher {
 	return m
 }
 
-// buildSecretMatcher compiles the structural matcher for one secret value. The
-// result is cached per value by the Engine, so this runs once per distinct
-// value, not per response.
-func buildSecretMatcher(value, placeholder string) *secretMatcher {
-	if value == "" || placeholder == "" {
-		return nil
-	}
-
+// secretForms builds the tree of every form the value is searched in.
+func secretForms(value string) (root *mnode, b64Patterns int) {
+	raw := valueNode(value)
+	enc := encodeNode
 	alts := []*mnode{
 		// Single layer, full spelling freedom (also matches the raw value, since
 		// every character's literal form is one of its spellings).
-		encodeValueFull(value, urlEncodeRune),
-		encodeValueFull(value, jsonEncodeRune),
-		encodeValueFull(value, htmlEncodeRune),
+		enc(raw, urlEncodeRune),
+		enc(raw, jsonEncodeRune),
+		enc(raw, htmlEncodeRune),
+		// Two layers, both with per-character freedom.
+		enc(enc(raw, urlEncodeRune), jsonEncodeRune),      // URL in JSON
+		enc(enc(raw, htmlEncodeRune), jsonEncodeRune),     // HTML entity in JSON
+		enc(enc(raw, jsonSerializerRune), htmlEncodeRune), // JSON in HTML
+		enc(enc(raw, urlEncodeRune), htmlEncodeRune),      // URL in HTML (href reflected, escaped)
+		enc(enc(raw, urlEncodeRune), urlEncodeRune),       // double URL-encoding (redirect param)
+		enc(enc(raw, jsonSerializerRune), urlEncodeRune),  // JSON in a query string or cookie
 	}
-	// Two layers: canonical inner, full structural outer.
-	addOuter := func(inners []string, outer func(rune) *mnode) {
-		for _, s := range inners {
-			alts = append(alts, encodeValueFull(s, outer))
-		}
-	}
-	addOuter(urlCanon(value), jsonEncodeRune)  // URL in JSON
-	addOuter(htmlCanon(value), jsonEncodeRune) // HTML entity in JSON
-	addOuter(jsonCanon(value), htmlEncodeRune) // JSON in HTML
-	addOuter(urlCanon(value), htmlEncodeRune)  // URL in HTML (href reflected, escaped)
-	// Double URL-encoding (a redirect param re-encoded): both layers are the
-	// server's, so give both full spelling freedom. URL's per-character encoding
-	// is small, so the compiled program stays modest.
-	alts = append(alts, encodeNode(encodeValueFull(value, urlEncodeRune), urlEncodeRune))
-	// JSON nested up to four layers deep. A server re-serializes consistently, so
-	// at each inner layer one of a few canonical serializers is applied (each a
-	// single concrete string, not the product of per-character spellings); the
-	// outermost, server-controlled layer gets full spelling freedom. The
-	// serializers differ exactly where frameworks differ -- non-ASCII kept literal
-	// (Go) vs. \uXXXX (Python/PHP ensure_ascii), HTML-escaped (Go/.NET), and `/`
-	// as `\/` (PHP) -- so Python ensure_ascii and PHP `\/` are caught at every
-	// depth, not only depth 2.
-	jsonSerializers := []func(string) string{
-		func(s string) string { return jsonEscapeGo(s, false) },                                                  // Go, non-ASCII literal
-		func(s string) string { return jsonEscapeGo(s, true) },                                                   // Go, HTML-escaped
-		func(s string) string { return asciiFold(jsonEscapeGo(s, false), false) },                                // Python ensure_ascii
-		func(s string) string { return asciiFold(jsonEscapeGo(s, true), false) },                                 // .NET-style HTML+ascii
-		func(s string) string { return asciiFold(strings.ReplaceAll(jsonEscapeGo(s, false), "/", `\/`), false) }, // PHP json_encode
-	}
-	for _, ser := range jsonSerializers {
-		chain := value
-		for depth := 2; depth <= 4; depth++ {
-			chain = ser(chain) // value serialized (depth-1) times
-			alts = append(alts, encodeValueFull(chain, jsonEncodeRune))
-		}
+	// JSON nested two to four layers deep: every inner layer is any serializer's
+	// output, chosen per character and per layer, the outermost is free-form.
+	inner := raw
+	for depth := 2; depth <= 4; depth++ {
+		inner = enc(inner, jsonSerializerRune)
+		alts = append(alts, enc(inner, jsonEncodeRune))
 	}
 
-	root := malt(alts...)
-	var b strings.Builder
-	root.writeRegex(&b)
-	pattern := b.String()
-	// Anchored (\A), leftmost-longest: the matcher is run only at prefilter
-	// candidate positions and must match exactly there. Longest makes it take the
-	// full encoding of the final character even when a shorter family would also
-	// match its literal form there (otherwise a trailing "&" written as "&#x26;"
-	// would mask only "&" and leave "#x26;" behind), across all families.
-	re := regexp.MustCompile(`\A(?:` + pattern + `)`)
-	re.Longest()
-
-	var firstByte [256]bool
-	root.addFirstBytes(&firstByte)
-
-	maxLen := root.maxBytes()
-
-	// Latin-1 raw bytes (a legacy-charset response) cannot be targeted by regexp.
-	var literals [][]byte
+	// Raw single-byte forms regular runes cannot express: a legacy 8-bit charset
+	// response, and a value that is not valid UTF-8 to begin with.
 	if lat, ok := latin1Bytes(value); ok && len(lat) >= minLiteralPattern {
-		literals = append(literals, lat)
+		alts = append(alts, mbytes(lat))
+	}
+	if !utf8.ValidString(value) {
+		alts = append(alts, mbytes([]byte(value)))
 	}
 
 	// Base64 of the raw value and of its canonical encoded forms (so base64 of a
 	// JSON/URL-escaped value is caught too, including when the value contains " or
-	// \). Each pattern's first byte and the longest boundary feed the prefilter
-	// and the hold-back window.
+	// \). The boundary characters are optional parts of the match: present inside
+	// a larger blob, absent when the value sits on a 3-byte boundary.
 	b64forms := [][]byte{[]byte(value)}
 	for _, f := range jsonCanon(value) {
 		b64forms = append(b64forms, []byte(f))
@@ -617,139 +549,203 @@ func buildSecretMatcher(value, placeholder string) *secretMatcher {
 	for _, f := range urlCanon(value) {
 		b64forms = append(b64forms, []byte(f))
 	}
-	var b64 []base64Pattern
-	b64seen := make(map[string]struct{})
+	seen := make(map[string]struct{})
 	for _, f := range b64forms {
 		for _, p := range base64PatternsFor(f) {
 			k := string(p.middle)
-			if _, dup := b64seen[k]; dup {
+			if _, dup := seen[k]; dup {
 				continue
 			}
-			b64seen[k] = struct{}{}
-			b64 = append(b64, p)
+			seen[k] = struct{}{}
+			alts = append(alts, p.node())
+			b64Patterns++
 		}
 	}
+	return malt(alts...), b64Patterns
+}
 
-	// Prefilter first bytes: regex starts, Latin-1 literal start, Base64 middle
-	// start (boundary chars are reached by looking back from the middle, so they
-	// need not be prefilter starts).
-	for _, lit := range literals {
-		firstByte[lit[0]] = true
-		if len(lit) > maxLen {
-			maxLen = len(lit)
-		}
+// buildSecretMatcher compiles the structural matcher for one secret value. The
+// result is cached per value by the Engine, so this runs once per distinct
+// value, not per response.
+func buildSecretMatcher(value, placeholder string) *secretMatcher {
+	if value == "" || placeholder == "" {
+		return nil
 	}
-	for i := range b64 {
-		firstByte[b64[i].middle[0]] = true
-		span := len(b64[i].middle)
-		if b64[i].hasLead {
-			span++
-		}
-		if b64[i].hasTail {
-			span++
-		}
-		if span > maxLen {
-			maxLen = span
-		}
-	}
-
+	root, b64Patterns := secretForms(value)
 	return &secretMatcher{
-		re:          re,
-		firstByte:   firstByte,
-		literals:    literals,
-		b64:         b64,
+		prog:        compileNFA(root),
 		placeholder: []byte(placeholder),
-		maxLen:      maxLen,
-		reSize:      len(pattern),
+		maxLen:      root.maxBytes(),
+		b64Patterns: b64Patterns,
 	}
 }
 
-// matchAt returns the longest match of the value starting at (or, for a Base64
-// left boundary, just before) position i in buf, as a [start,end) span. A match
-// is tried only at prefilter candidates. start may be i-1 when a Base64 leading
-// boundary character precedes the middle and has not yet been emitted
-// (start >= emitFrom guarantees that).
-func (m *secretMatcher) matchAt(buf []byte, i, emitFrom int) (start, end int, ok bool) {
-	start, end = i, i
-	// Regex (anchored, leftmost-longest) over a bounded window.
-	hi := i + m.maxLen
-	if hi > len(buf) {
-		hi = len(buf)
-	}
-	if loc := m.re.FindIndex(buf[i:hi]); loc != nil && loc[0] == 0 && loc[1] > 0 {
-		end, ok = i+loc[1], true
-	}
-	// Latin-1 raw-byte literals.
-	for _, lit := range m.literals {
-		if bytes.HasPrefix(buf[i:], lit) && i+len(lit) > end {
-			start, end, ok = i, i+len(lit), true
-		}
-	}
-	// Base64, with optional boundary characters.
-	for k := range m.b64 {
-		p := &m.b64[k]
-		if !bytes.HasPrefix(buf[i:], p.middle) {
-			continue
-		}
-		s, e := i, i+len(p.middle)
-		if p.hasLead && i-1 >= emitFrom && p.lead[buf[i-1]] {
-			s = i - 1
-		}
-		if p.hasTail && e < len(buf) && p.tail[buf[e]] {
-			e++
-		}
-		if e-s > end-start {
-			start, end, ok = s, e, true
-		}
-	}
-	return start, end, ok
+// ---------------------------------------------------------------------------
+// Scanning. One scanner serves the buffered and the streamed path, so both mask
+// byte-identically: matches are non-overlapping, the leftmost start wins and at
+// that start the longest match.
+// ---------------------------------------------------------------------------
+
+type scanner struct {
+	m *secretMatcher
+	c *matchCache
+
+	buf  []byte // undecided bytes; everything before buf[0] has been emitted
+	fed  int    // buf[:fed] has been consumed by the unanchored DFA
+	fs   int32  // its state after buf[:fed]
+	last int    // lower bound for the start of any thread live at fed
+
+	// Anchored state for a held partial match starting at buf[0], so a match
+	// arriving in small reads is not re-run from its first byte on every read.
+	heldValid bool
+	heldState int32
+	heldFed   int
+	heldEpoch int
+
+	out     []byte
+	matches int
+	// Buffered mode: nothing is copied until the first match, so an unchanged
+	// body is returned as is. skipped counts the input bytes emitted so far.
+	lazy    []byte
+	skipped int
 }
 
-// scan masks buf left-to-right. It runs the matcher only at prefilter candidate
-// bytes and, when !eof, stops at the first candidate whose match window is not
-// yet fully buffered, returning how many leading bytes were processed so the
-// caller can drop them (processed bytes are never re-scanned). At eof everything
-// is flushed.
-func (m *secretMatcher) scan(buf []byte, eof bool) (out []byte, consumed int) {
-	emitFrom, i := 0, 0
-	for i < len(buf) {
-		if !m.firstByte[buf[i]] {
-			i++
-			continue
-		}
-		if !eof && i+m.maxLen > len(buf) {
-			break // match window may extend past the buffer; wait for more
-		}
-		s, e, ok := m.matchAt(buf, i, emitFrom)
-		if ok {
-			out = append(out, buf[emitFrom:s]...)
-			out = append(out, m.placeholder...)
-			i, emitFrom = e, e
-			continue
-		}
-		i++
+func (sc *scanner) emit(seg []byte) {
+	if sc.lazy != nil && sc.matches == 0 {
+		sc.skipped += len(seg)
+		return
 	}
-	out = append(out, buf[emitFrom:i]...)
-	return out, i
+	sc.out = append(sc.out, seg...)
 }
 
-// maskAll masks every occurrence in a fully-buffered slice.
+func (sc *scanner) emitPlaceholder() {
+	if sc.lazy != nil && sc.matches == 0 {
+		sc.out = make([]byte, 0, len(sc.lazy))
+		sc.out = append(sc.out, sc.lazy[:sc.skipped]...)
+	}
+	sc.matches++
+	sc.out = append(sc.out, sc.m.placeholder...)
+}
+
+// rebase drops buf[:k] and restarts the search at the new buf[0].
+func (sc *scanner) rebase(k int) {
+	sc.buf = sc.buf[k:]
+	sc.fed, sc.fs, sc.last = 0, dfaStart, 0
+	sc.heldValid = false
+}
+
+// run processes sc.buf as far as it can be decided. With eof nothing is held
+// back; otherwise the undecided tail stays in sc.buf.
+func (sc *scanner) run(eof bool) {
+	for {
+		var hit bool
+		sc.fed, sc.fs, sc.last, hit = sc.c.runFind(sc.buf, sc.fed, sc.fs, sc.last)
+		if !hit {
+			sc.settle(eof)
+			return
+		}
+		if !sc.resolve(eof) {
+			return
+		}
+	}
+}
+
+// resolve is called when some match ends at sc.fed. It finds the leftmost
+// position a match starts at and masks the longest match there. It returns false
+// when that cannot be decided yet because the candidate may still grow.
+func (sc *scanner) resolve(eof bool) bool {
+	lo := sc.last
+	if l := sc.fed - sc.m.maxLen; l > lo {
+		lo = l
+	}
+	for p := lo; p < sc.fed; p++ {
+		n, _, alive := sc.c.runAt(dfaStart, sc.buf[p:])
+		if alive && !eof {
+			sc.emit(sc.buf[:p])
+			sc.rebase(p)
+			return false
+		}
+		if n > 0 {
+			sc.emit(sc.buf[:p])
+			sc.emitPlaceholder()
+			sc.rebase(p + n)
+			return true
+		}
+	}
+	// Not reachable: the match ending at fed starts within [lo, fed).
+	sc.fs, sc.last = dfaStart, sc.fed
+	return true
+}
+
+// settle is called when all of sc.buf has been searched without a match ending
+// in it. It emits everything except the longest suffix that is still the
+// beginning of a possible match -- the live state of the automaton, not a fixed
+// window.
+func (sc *scanner) settle(eof bool) {
+	if eof || sc.fs == dfaStart {
+		sc.emit(sc.buf)
+		sc.rebase(len(sc.buf))
+		return
+	}
+	hold, state := sc.liveSuffix()
+	sc.emit(sc.buf[:hold])
+	sc.buf = sc.buf[hold:]
+	sc.fed -= hold
+	sc.last = 0
+	sc.heldValid = len(sc.buf) > 0
+	sc.heldState, sc.heldFed, sc.heldEpoch = state, len(sc.buf), sc.c.at.epoch
+}
+
+// liveSuffix returns the start of the oldest partial match still live at the end
+// of sc.buf (len(sc.buf) if none) and the anchored state reached from there.
+func (sc *scanner) liveSuffix() (int, int32) {
+	lo := sc.last
+	if l := len(sc.buf) - sc.m.maxLen; l > lo {
+		lo = l
+	}
+	for p := lo; p < len(sc.buf); p++ {
+		state, from := dfaStart, p
+		if p == 0 && sc.heldValid && sc.heldEpoch == sc.c.at.epoch {
+			state, from = sc.heldState, sc.heldFed
+		}
+		if _, end, alive := sc.c.runAt(state, sc.buf[from:]); alive {
+			return p, end
+		}
+	}
+	return len(sc.buf), dfaDead
+}
+
+// maskAll masks every occurrence in a fully-buffered slice. An input without a
+// match is returned as is, not copied.
 func (m *secretMatcher) maskAll(buf []byte) []byte {
-	out, _ := m.scan(buf, true)
-	return out
+	if len(buf) == 0 {
+		return buf
+	}
+	c := m.getCache()
+	defer m.putCache(c)
+	sc := scanner{m: m, c: c, buf: buf, fs: dfaStart, lazy: buf}
+	sc.run(true)
+	if sc.matches == 0 {
+		return buf
+	}
+	return sc.out
 }
 
 // maskingReader streams bytes from src, masking one matcher's reflected value
-// with the placeholder and holding back a bounded window so a match spanning a
-// read boundary is still caught. For several secrets the readers are chained
-// (one per matcher); placeholders never contain another secret, so order is
-// irrelevant. onEOF (optional) runs once the source is drained -- used to mask
-// response trailers, whose values are only populated after the body is read.
+// with the placeholder. It holds back only the bytes that can still turn into a
+// match (see scanner.settle), so a value spanning a read boundary is caught and
+// an event that does not end in the beginning of a value passes at once. For
+// several secrets the readers are chained (one per matcher); placeholders never
+// contain another secret, so order is irrelevant. onEOF (optional) runs once the
+// source is drained -- used to mask response trailers, whose values are only
+// populated after the body is read.
 type maskingReader struct {
 	src     io.Reader
 	matcher *secretMatcher
-	buf     []byte
+	sc      *scanner
+	held    []byte // backing store of the scanner's undecided tail
 	out     []byte
+	outOff  int
 	rbuf    []byte // reused read buffer, so a Read does not allocate per call
 	eof     bool
 	onEOF   func()
@@ -770,42 +766,48 @@ func chainMaskingReaders(src io.Reader, matchers []*secretMatcher, onEOF func())
 }
 
 func (r *maskingReader) Read(p []byte) (int, error) {
-	for len(r.out) == 0 {
-		if r.eof && len(r.buf) == 0 {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for r.outOff == len(r.out) {
+		if r.eof {
+			if r.sc != nil {
+				r.matcher.putCache(r.sc.c)
+				r.sc = nil
+			}
 			if r.onEOF != nil {
 				r.onEOF()
 				r.onEOF = nil
 			}
 			return 0, io.EOF
 		}
-		if !r.eof {
-			if r.rbuf == nil {
-				r.rbuf = make([]byte, 32*1024)
-			}
-			n, err := r.src.Read(r.rbuf)
-			if n > 0 {
-				r.buf = append(r.buf, r.rbuf[:n]...)
-			}
-			if err == io.EOF {
-				r.eof = true
-			} else if err != nil {
-				return 0, err
-			}
+		if r.rbuf == nil {
+			r.rbuf = make([]byte, 32*1024)
+			r.sc = &scanner{m: r.matcher, c: r.matcher.getCache(), fs: dfaStart}
 		}
-		// Scan only the buffered bytes; scan() processes a prefix and reports how
-		// much was consumed, retaining only an unresolved tail (from the first
-		// candidate whose window is incomplete). Processed bytes are dropped, so
-		// nothing is re-scanned as the stream grows.
-		masked, consumed := r.matcher.scan(r.buf, r.eof)
-		if len(masked) > 0 {
-			r.out = append(r.out, masked...)
+		n, err := r.src.Read(r.rbuf)
+		if err == io.EOF {
+			r.eof = true
+		} else if err != nil {
+			return 0, err
 		}
-		if consumed > 0 {
-			r.buf = r.buf[consumed:]
+		if n == 0 && !r.eof {
+			continue
 		}
+		// The scanner works on held+new bytes and keeps its position in them, so
+		// no byte is searched twice; afterwards only the undecided tail is kept.
+		sc := r.sc
+		work := append(r.held, r.rbuf[:n]...)
+		sc.buf = work
+		sc.out = r.out[:0]
+		sc.run(r.eof)
+		r.out, r.outOff = sc.out, 0
+		k := copy(work, sc.buf)
+		r.held = work[:k]
+		sc.buf = r.held
 	}
-	n := copy(p, r.out)
-	r.out = r.out[n:]
+	n := copy(p, r.out[r.outOff:])
+	r.outOff += n
 	return n, nil
 }
 
