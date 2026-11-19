@@ -210,6 +210,9 @@ func buildCreateNetworkParams(opts CreateOptions, wireInterception *api.NetworkI
 			if s.Placeholder != "" {
 				secret["placeholder"] = s.Placeholder
 			}
+			if len(s.ReplaceInBody) > 0 {
+				secret["replace_in_body"] = s.ReplaceInBody
+			}
 			secrets[s.Name] = secret
 		}
 		network["secrets"] = secrets

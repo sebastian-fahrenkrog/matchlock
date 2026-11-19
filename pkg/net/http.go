@@ -512,6 +512,15 @@ func (i *HTTPInterceptor) tunnelWebSocket(guestConn net.Conn, guestReader *bufio
 	// emits a second entry carrying the per-direction byte counts.
 	i.emitWebSocketEvent(req, host, secure, 0, 0, time.Since(start))
 
+	// A body-secret host could reflect the real secret in a server->guest
+	// frame. OnResponse never runs on a tunnel, so mask that direction here;
+	// WebSocket compression was stripped on the upgrade, so frames are
+	// cleartext. The guest->upstream direction carries only placeholders.
+	var upstreamSrc io.Reader = upstreamReader
+	if mask := i.policy.ResponseStreamMasker(host); mask != nil {
+		upstreamSrc = mask(upstreamReader)
+	}
+
 	var toUpstream, toGuest int64
 	done := make(chan struct{}, 2)
 	go func() {
@@ -519,7 +528,7 @@ func (i *HTTPInterceptor) tunnelWebSocket(guestConn net.Conn, guestReader *bufio
 		done <- struct{}{}
 	}()
 	go func() {
-		toGuest, _ = io.Copy(guestConn, upstreamReader)
+		toGuest, _ = io.Copy(guestConn, upstreamSrc)
 		done <- struct{}{}
 	}()
 

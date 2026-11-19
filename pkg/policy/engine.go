@@ -22,6 +22,10 @@ type Engine struct {
 	networkRules []compiledNetworkRule
 	networkHook  networkHookInvoker
 	denyRequests []denyRequestRule
+	// bodyTargets holds the compiled ReplaceInBody targets per secret name.
+	// A secret absent here (or with an empty slice) never gets body
+	// substitution and never tightens the body leak check.
+	bodyTargets map[string][]bodyTarget
 
 	// Eigener Mutex, weil OnRequest e.mu bereits als RLock hält.
 	fileMu    sync.Mutex
@@ -47,20 +51,21 @@ func NewEngine(config *api.NetworkConfig) *Engine {
 		networkRules: compileNetworkRules(config.Interception),
 		networkHook:  newNetworkHookInvoker(config),
 		denyRequests: compileDenyRequests(config.DenyRequests),
+		bodyTargets:  make(map[string][]bodyTarget),
 		fileCache:    make(map[string]cachedSecret),
 	}
 
 	for name, secret := range config.Secrets {
 		if secret.Placeholder == "" {
-			placeholder := generatePlaceholder()
-			config.Secrets[name] = api.Secret{
-				Value:       secret.Value,
-				ValueFile:   secret.ValueFile,
-				Placeholder: placeholder,
-				Hosts:       secret.Hosts,
-			}
+			// Set only the placeholder; copying field-by-field here silently
+			// drops any field added to api.Secret later (ReplaceInBody did).
+			secret.Placeholder = generatePlaceholder()
+			config.Secrets[name] = secret
 		}
 		e.placeholders[name] = config.Secrets[name].Placeholder
+		if targets := compileBodyTargets(config.Secrets[name].ReplaceInBody); len(targets) > 0 {
+			e.bodyTargets[name] = targets
+		}
 	}
 
 	return e
@@ -249,9 +254,29 @@ func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error
 		return nil, err
 	}
 
+	// A host with a body-substitution secret must send responses the proxy can
+	// read and mask: force identity encoding and drop WebSocket compression so a
+	// reflected secret can be masked on the way back (see maskSecretsInResponse).
+	if e.hostHasBodySecret(host) {
+		prepareBodySecretRequest(req)
+	}
+
+	// Buffer the request body only when a secret opts into body substitution;
+	// the default path never touches the body (keeps streaming uploads intact).
+	pending, err := e.bufferRequestBody(req)
+	if err != nil {
+		return nil, err
+	}
+
 	for name, secret := range e.config.Secrets {
 		if !e.isSecretAllowedForHost(name, host) {
 			if e.requestContainsPlaceholder(req, secret.Placeholder) {
+				return nil, api.ErrSecretLeak
+			}
+			// Body leak check, scoped to opted-in secrets so existing behaviour
+			// (a body placeholder to an allowed host passes through) is unchanged
+			// for secrets without ReplaceInBody.
+			if len(e.bodyTargets[name]) > 0 && pending.containsPlaceholder(secret.Placeholder) {
 				return nil, api.ErrSecretLeak
 			}
 			continue
@@ -263,7 +288,22 @@ func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error
 			continue
 		}
 		e.replaceInRequest(req, secret.Placeholder, value)
+
+		if len(e.bodyTargets[name]) == 0 {
+			continue
+		}
+		if e.bodyTargetMatches(name, req) {
+			if err := pending.substitute(secret.Placeholder, value); err != nil {
+				return nil, err
+			}
+		} else if pending.containsPlaceholder(secret.Placeholder) {
+			// Allowed host, but no target admits this method/path: the
+			// placeholder in the body is refused like a header leak would be.
+			return nil, api.ErrSecretLeak
+		}
 	}
+
+	pending.finalize(req)
 
 	return req, nil
 }
@@ -273,7 +313,11 @@ func (e *Engine) OnResponse(resp *http.Response, req *http.Request, host string)
 	defer e.mu.RUnlock()
 
 	host = strings.Split(host, ":")[0]
-	return e.applyAfterNetworkRules(resp, req, host)
+	resp, err := e.applyAfterNetworkRules(resp, req, host)
+	if err != nil {
+		return nil, err
+	}
+	return e.maskSecretsInResponse(resp, host)
 }
 
 // resolveValue liefert den aktuellen Wert eines Secrets. Bei dateibasierten

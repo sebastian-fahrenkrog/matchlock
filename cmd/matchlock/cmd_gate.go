@@ -52,6 +52,7 @@ func init() {
 	f.StringArray("secret-placeholder", nil, "Secret placeholder override (NAME=PLACEHOLDER)")
 	f.String("secret-file", "", "JSON file with full secret definitions")
 	f.StringArray("secret-from-file", nil, "Secret read from a file at request time (NAME=/path@host1,host2)")
+	f.StringArray("secret-body-target", nil, "Allow a secret's placeholder to be replaced in the request body for a target: \"NAME=METHOD PATH-REGEX\" (form/json only; repeatable)")
 	f.StringSlice("dns-servers", nil, "Upstream DNS servers (default: the container's /etc/resolv.conf, with Docker's external servers in place of its embedded resolver; else 8.8.8.8, 8.8.4.4)")
 	f.Bool("allow-private-ips", false, "Allow connections to private IP ranges")
 	f.Bool("guard-resolved-ips", false, "Refuse allowed names that resolve to loopback, link-local, metadata or host addresses")
@@ -132,7 +133,7 @@ func parseGateOptions(cmd *cobra.Command) (*gateOptions, error) {
 	}
 	opts.owner = owner
 
-	secrets, err := parseRunSecrets(array("secret"), array("secret-placeholder"), str("secret-file"), array("secret-from-file"))
+	secrets, err := parseRunSecrets(array("secret"), array("secret-placeholder"), str("secret-file"), array("secret-from-file"), array("secret-body-target"))
 	if err != nil {
 		return nil, err
 	}

@@ -155,6 +155,42 @@ func ParseDenyRequest(entry string) (string, string, *regexp.Regexp, error) {
 	return method, fields[1], re, nil
 }
 
+// ParseBodyTarget splits a Secret.ReplaceInBody entry into method (upper-cased,
+// "*" for any) and a compiled path regexp. The notation mirrors ParseDenyRequest
+// without the host field, since a secret's host is already fixed by Secret.Hosts:
+// "METHOD PATH-REGEX", e.g. "POST /auth/".
+func ParseBodyTarget(entry string) (string, *regexp.Regexp, error) {
+	fields := strings.Fields(entry)
+	if len(fields) != 2 {
+		return "", nil, errx.With(ErrInvalidConfig, ": replace_in_body entry %q: expected \"METHOD PATH-REGEX\"", entry)
+	}
+	method := strings.ToUpper(fields[0])
+	if method != "*" {
+		for _, r := range method {
+			if r < 'A' || r > 'Z' {
+				return "", nil, errx.With(ErrInvalidConfig, ": replace_in_body entry %q: method must be letters or *", entry)
+			}
+		}
+	}
+	re, err := regexp.Compile(fields[1])
+	if err != nil {
+		return "", nil, errx.With(ErrInvalidConfig, ": replace_in_body entry %q: %v", entry, err)
+	}
+	return method, re, nil
+}
+
+// ValidateSecretBodyTargets checks every ReplaceInBody entry of every secret.
+func ValidateSecretBodyTargets(secrets map[string]Secret) error {
+	for name, secret := range secrets {
+		for _, entry := range secret.ReplaceInBody {
+			if _, _, err := ParseBodyTarget(entry); err != nil {
+				return errx.With(ErrInvalidConfig, ": secret %q: %v", name, err)
+			}
+		}
+	}
+	return nil
+}
+
 // GetDNSServers returns the configured DNS servers or defaults.
 func (n *NetworkConfig) GetDNSServers() []string {
 	if n != nil && len(n.DNSServers) > 0 {
@@ -178,6 +214,9 @@ func (n *NetworkConfig) Validate() error {
 	}
 	if err := ValidateSecretPlaceholders(n.Secrets); err != nil {
 		return errx.With(ErrInvalidConfig, ": %v", err)
+	}
+	if err := ValidateSecretBodyTargets(n.Secrets); err != nil {
+		return err
 	}
 	if err := ValidateDenyRequests(n.DenyRequests); err != nil {
 		return err
@@ -211,6 +250,20 @@ type Secret struct {
 	// tokens): the guest only ever holds the placeholder and cannot refresh
 	// anything itself. When set, this takes precedence over Value.
 	ValueFile string `json:"value_file,omitempty"`
+
+	// ReplaceInBody opts this secret into request-body substitution, which is
+	// off by default (a server may log or echo the body, so the body stays a
+	// placeholder unless a target explicitly allows it -- see the long comment
+	// in pkg/policy on replaceInRequest). Each entry is a target of the form
+	// "METHOD PATH-REGEX" -- the same notation as DenyRequests minus the host
+	// (the host is already fixed by Hosts): METHOD upper-case or "*" for any,
+	// PATH-REGEX matched against the cleaned, lower-cased request path (no
+	// query), e.g. "POST /auth/". Substitution happens only when host (Hosts),
+	// method and path all match, and only for application/x-www-form-urlencoded
+	// and application/json bodies. Opting in also tightens the leak check (the
+	// placeholder in a body that no target admits is refused with
+	// ErrSecretLeak) and turns on response masking for this secret's hosts.
+	ReplaceInBody []string `json:"replace_in_body,omitempty"`
 }
 
 type VFSConfig struct {

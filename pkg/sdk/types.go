@@ -90,6 +90,11 @@ type Secret struct {
 	Placeholder string
 	// Hosts is a list of hosts where this secret can be used (supports wildcards)
 	Hosts []string
+	// ReplaceInBody opts this secret into request-body substitution. Each entry
+	// is a "METHOD PATH-REGEX" target (e.g. "POST /auth/"); substitution happens
+	// only when host, method and path all match and the body is form or JSON.
+	// Off by default. See api.Secret.ReplaceInBody.
+	ReplaceInBody []string
 }
 
 // Network hook phases.

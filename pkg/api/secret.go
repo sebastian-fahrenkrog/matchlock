@@ -119,6 +119,30 @@ func ParseSecretPlaceholder(s string) (string, string, error) {
 	return name, placeholder, nil
 }
 
+// ParseSecretBodyTarget parses a body-replacement target in the format
+// "NAME=METHOD PATH-REGEX" (e.g. "GUESTOO_PW=POST /auth/"). It returns the
+// secret name and the "METHOD PATH-REGEX" target to append to that secret's
+// ReplaceInBody list; the target itself is validated with ParseBodyTarget by
+// the caller / config validation.
+func ParseSecretBodyTarget(s string) (string, string, error) {
+	eqIdx := strings.Index(s, "=")
+	if eqIdx == -1 {
+		return "", "", fmt.Errorf("missing = (format: NAME=METHOD PATH-REGEX)")
+	}
+
+	name := strings.TrimSpace(s[:eqIdx])
+	if name == "" {
+		return "", "", fmt.Errorf("secret name cannot be empty")
+	}
+
+	target := strings.TrimSpace(s[eqIdx+1:])
+	if target == "" {
+		return "", "", fmt.Errorf("body target cannot be empty (format: NAME=METHOD PATH-REGEX)")
+	}
+
+	return name, target, nil
+}
+
 type namedSecretPlaceholder struct {
 	name  string
 	value string

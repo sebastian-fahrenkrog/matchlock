@@ -139,10 +139,85 @@ For non-SSE responses, replacements are applied to the full response body.
 
 Secret placeholders are replaced in:
 
-- request headers
+- request headers (including HTTP Basic auth)
 - URL/query string
+- the request body, only for secrets that explicitly opt in (see below)
 
-Request body replacement is intentionally not performed for secrets.
+### Why the body is off by default
+
+A request body is handed to the remote server's application layer, which may log
+it or echo it back in a response. Replacing a placeholder with the real secret in
+every body would therefore risk the real value coming straight back into the VM
+in a response — the one thing the sandbox exists to prevent. So the body is left
+untouched unless a secret opts in, and opting in also turns on **response masking**
+(below) so a reflected value is caught on the way back.
+
+### Body replacement (opt-in, for login forms)
+
+A secret opts into body substitution with one or more targets, each written as
+`METHOD PATH-REGEX` — the same notation as `deny_requests` without the host (the
+host is already fixed by the secret's `hosts`):
+
+- `METHOD` is upper-case, or `*` for any method.
+- `PATH-REGEX` is matched against the **cleaned, lower-cased** request path with
+  the query stripped — exactly like `deny_requests`. `path.Clean` removes a
+  trailing slash, so a login at `POST /auth/` is matched by the regex `/auth`
+  (write `/auth/?` if you want to pin the optional slash, or `^/auth/?$` to anchor).
+
+Substitution happens only when host **and** method **and** path all match, and
+only for `application/x-www-form-urlencoded` and `application/json` bodies:
+
+- **Form:** the placeholder (a form field value) is replaced with the real value,
+  URL-encoded (`&`, `=`, `+`, `%`, spaces, umlauts handled).
+- **JSON:** the placeholder is replaced with the real value, escaped as a JSON
+  string (quotes, backslashes, control characters).
+- `Content-Length` is recomputed; a `chunked` request body is converted to a
+  definite length.
+- Other content types (multipart, binary) are **not** substituted.
+- A compressed (`Content-Encoding`) request body, or a form/JSON body past the
+  10 MiB buffer cap, is refused (`ErrBodyReplace`) rather than sent unvetted.
+
+Opting in also **tightens the leak check**: if an opted-in secret's placeholder
+appears in a form/JSON body of a request that no target admits (wrong host,
+method or path), the request is refused with `ErrSecretLeak`, just as a header
+leak is. Secrets **without** the option are unchanged: their placeholder in a
+body still passes through to an allowed host as before (the tightening is scoped
+to opted-in secrets so existing behaviour does not break).
+
+Configure it with:
+
+- CLI: `--secret-body-target 'NAME=METHOD PATH-REGEX'` (repeatable), e.g.
+  `--secret GUESTOO_PW=s3cr3t@app.guestoo.de --secret-body-target 'GUESTOO_PW=POST /auth'`
+- `--secret-file` / config JSON: a `"replace_in_body": ["POST /auth"]` array on the secret.
+- Go SDK: `AddSecretWithBodyReplacement("GUESTOO_PW", value, []string{"POST /auth"}, "app.guestoo.de")`.
+
+### Response masking
+
+For every response from a host that has a body-replacement secret (not just the
+login response), the real value is replaced with the placeholder before the
+response reaches the VM, in response headers and body, in raw, URL-encoded and
+JSON-escaped forms. To make masking reliable the proxy, on requests to these
+hosts, forces `Accept-Encoding: identity` and strips `Sec-WebSocket-Extensions`
+(so WebSocket frames stay uncompressed). Handling by response shape:
+
+- **Buffered, identity/gzip:** fully masked (gzip is decoded first, then the
+  `Content-Encoding` is dropped).
+- **Streamed / SSE / chunked / unknown-length:** masked on the fly by a reader
+  that holds back a short boundary window, so a value spanning a chunk boundary
+  is still caught; the stream keeps flowing.
+- **Any other content coding** (e.g. brotli) that survives the forced identity
+  is refused (`ErrResponseMask`) rather than passed through unmasked — the safe
+  side.
+- **WebSocket:** the server→guest direction is masked with the same streaming
+  reader (frames are uncompressed because the extension was stripped). Limit:
+  masking is byte-level, so a reflected value inside a binary/opaque frame
+  payload that is not contiguous cleartext is not guaranteed to be masked. The
+  guest never holds the real value, so a leak still requires the server to
+  reflect the credential in a frame.
+
+Audit records keep the placeholder, never the real value: the request body is
+recorded before substitution, and `Redact` replaces any real value with its
+placeholder before anything is written.
 
 ## Go SDK Example With Hooks
 

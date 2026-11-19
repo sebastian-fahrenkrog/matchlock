@@ -134,6 +134,7 @@ func init() {
 	runCmd.Flags().Bool("dns-allowlist", false, "Answer guest DNS queries only for names matching --allow-host and refuse the rest")
 	runCmd.Flags().StringArray("deny-request", nil, "Refuse a request on an allowed host before any secret is put in: \"METHOD HOST PATH-REGEX\" (METHOD * for any; can be repeated)")
 	runCmd.Flags().StringArray("secret-from-file", nil, "Secret whose value is read from a file at request time (NAME=/path/to/file@host1,host2)")
+	runCmd.Flags().StringArray("secret-body-target", nil, "Allow a secret's placeholder to be replaced in the request body for a target: \"NAME=METHOD PATH-REGEX\" (e.g. \"PW=POST /auth/\"; form/json only; can be repeated)")
 	runCmd.Flags().String("audit-db", "", "Record every outbound request into this SQLite file (method, host, url, status, bytes, duration, blocked)")
 	runCmd.Flags().String("record", "", "Record full request/response exchanges as JSONL (headers and bodies, credentials stay placeholders)")
 	runCmd.Flags().StringArrayP("publish", "p", nil, "Publish a host port to a sandbox port ([LOCAL_PORT:]REMOTE_PORT)")
@@ -237,6 +238,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	dnsAllowlist, _ := cmd.Flags().GetBool("dns-allowlist")
 	denyRequests, _ := cmd.Flags().GetStringArray("deny-request")
 	secretFromFiles, _ := cmd.Flags().GetStringArray("secret-from-file")
+	secretBodyTargets, _ := cmd.Flags().GetStringArray("secret-body-target")
 	auditDB, _ := cmd.Flags().GetString("audit-db")
 	recordPath, _ := cmd.Flags().GetString("record")
 	publishSpecs, _ := cmd.Flags().GetStringArray("publish")
@@ -388,7 +390,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 		extraDisks = append(extraDisks, diskMount)
 	}
 
-	parsedSecrets, err := parseRunSecrets(secrets, secretPlaceholders, secretFile, secretFromFiles)
+	parsedSecrets, err := parseRunSecrets(secrets, secretPlaceholders, secretFile, secretFromFiles, secretBodyTargets)
 	if err != nil {
 		return err
 	}
@@ -594,7 +596,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func parseRunSecrets(secretSpecs, placeholderSpecs []string, secretFile string, secretFromFileSpecs []string) (map[string]api.Secret, error) {
+func parseRunSecrets(secretSpecs, placeholderSpecs []string, secretFile string, secretFromFileSpecs, bodyTargetSpecs []string) (map[string]api.Secret, error) {
 	parsedSecrets := make(map[string]api.Secret)
 
 	if secretFile != "" {
@@ -642,11 +644,31 @@ func parseRunSecrets(secretSpecs, placeholderSpecs []string, secretFile string, 
 		parsedSecrets[name] = secret
 	}
 
+	// Opt a secret into request-body substitution for a METHOD PATH-REGEX
+	// target (e.g. "GUESTOO_PW=POST /auth/"). Validated below along with the
+	// placeholders.
+	for _, s := range bodyTargetSpecs {
+		name, target, err := api.ParseSecretBodyTarget(s)
+		if err != nil {
+			return nil, errx.With(ErrInvalidSecret, " %q: %v", s, err)
+		}
+
+		secret, ok := parsedSecrets[name]
+		if !ok {
+			return nil, errx.With(ErrInvalidSecret, " body target %q references unknown secret %q", s, name)
+		}
+		secret.ReplaceInBody = append(secret.ReplaceInBody, target)
+		parsedSecrets[name] = secret
+	}
+
 	if len(parsedSecrets) == 0 {
 		return nil, nil
 	}
 
 	if err := api.ValidateSecretPlaceholders(parsedSecrets); err != nil {
+		return nil, errx.With(ErrInvalidSecret, " %v", err)
+	}
+	if err := api.ValidateSecretBodyTargets(parsedSecrets); err != nil {
 		return nil, errx.With(ErrInvalidSecret, " %v", err)
 	}
 

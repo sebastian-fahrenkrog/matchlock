@@ -154,6 +154,21 @@ func (b *SandboxBuilder) AddSecretWithPlaceholder(name, value, placeholder strin
 	return b
 }
 
+// AddSecretWithBodyReplacement registers a secret whose placeholder is also
+// replaced in the request body for the given "METHOD PATH-REGEX" targets (e.g.
+// "POST /auth/"). Substitution is limited to form and JSON bodies on the given
+// hosts; responses from those hosts are masked so a reflected value never
+// reaches the VM. See api.Secret.ReplaceInBody.
+func (b *SandboxBuilder) AddSecretWithBodyReplacement(name, value string, bodyTargets []string, hosts ...string) *SandboxBuilder {
+	b.opts.Secrets = append(b.opts.Secrets, Secret{
+		Name:          name,
+		Value:         value,
+		Hosts:         hosts,
+		ReplaceInBody: bodyTargets,
+	})
+	return b
+}
+
 // WithDNSServers overrides the default DNS servers (8.8.8.8, 8.8.4.4).
 func (b *SandboxBuilder) WithDNSServers(servers ...string) *SandboxBuilder {
 	b.opts.DNSServers = append(b.opts.DNSServers, servers...)
