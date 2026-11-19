@@ -704,11 +704,11 @@ func loadSecretsFile(path string) (map[string]api.Secret, error) {
 		if secret.Value == "" {
 			return nil, fmt.Errorf("secret %q must specify a value", name)
 		}
-		secrets[name] = api.Secret{
-			Value:       secret.Value,
-			Placeholder: strings.TrimSpace(secret.Placeholder),
-			Hosts:       trimmedHosts,
-		}
+		// Mutate the decoded value in place rather than rebuilding it field by
+		// field, so fields like ReplaceInBody are not silently dropped.
+		secret.Placeholder = strings.TrimSpace(secret.Placeholder)
+		secret.Hosts = trimmedHosts
+		secrets[name] = secret
 	}
 
 	return secrets, nil
