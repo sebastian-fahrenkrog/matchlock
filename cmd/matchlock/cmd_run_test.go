@@ -239,7 +239,7 @@ func TestParseRunSecretsWithPlaceholderOverride(t *testing.T) {
 	secrets, err := parseRunSecrets(
 		[]string{"GH_TOKEN=gho_real_token@github.com"},
 		[]string{"GH_TOKEN=gho_sandbox_placeholder"},
-		"", nil,
+		"", nil, nil,
 	)
 	require.NoError(t, err)
 	require.Contains(t, secrets, "GH_TOKEN")
@@ -286,7 +286,7 @@ func TestParseRunSecretsLoadsSecretFile(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(path, data, 0644))
 
-	secrets, err := parseRunSecrets(nil, nil, path, nil)
+	secrets, err := parseRunSecrets(nil, nil, path, nil, nil)
 	require.NoError(t, err)
 	require.Contains(t, secrets, "GH_TOKEN")
 	assert.Equal(t, "gho_real_token", secrets["GH_TOKEN"].Value)
@@ -295,7 +295,7 @@ func TestParseRunSecretsLoadsSecretFile(t *testing.T) {
 }
 
 func TestParseRunSecretsRejectsUnknownPlaceholderReference(t *testing.T) {
-	_, err := parseRunSecrets(nil, []string{"GH_TOKEN=gho_sandbox_placeholder"}, "", nil)
+	_, err := parseRunSecrets(nil, []string{"GH_TOKEN=gho_sandbox_placeholder"}, "", nil, nil)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrInvalidSecret)
 	assert.Contains(t, err.Error(), "unknown secret")
@@ -311,7 +311,7 @@ func TestParseRunSecretsRejectsOverlappingPlaceholderValues(t *testing.T) {
 			"A=foo",
 			"B=foobar",
 		},
-		"", nil,
+		"", nil, nil,
 	)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrInvalidSecret)
@@ -329,7 +329,7 @@ func TestParseRunSecretsRejectsPlaceholderOverlapWithGeneratedFormat(t *testing.
 		[]string{
 			"A=SECRET",
 		},
-		"", nil,
+		"", nil, nil,
 	)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrInvalidSecret)
@@ -379,9 +379,86 @@ func TestRunSecretFromFileMultipleHosts(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, specs, spec)
 
-	secrets, err := parseRunSecrets(nil, nil, "", []string{spec})
+	secrets, err := parseRunSecrets(nil, nil, "", []string{spec}, nil)
 	require.NoError(t, err)
 	s := secrets["SANDBURG_RC_ACCESS"]
 	assert.Equal(t, f, s.ValueFile)
 	assert.Equal(t, []string{"api.anthropic.com", "bridge.claudeusercontent.com"}, s.Hosts)
+}
+
+func TestParseRunSecretsAppliesBodyTarget(t *testing.T) {
+	secrets, err := parseRunSecrets(
+		[]string{"GUESTOO_PW=s3cr3t@app.guestoo.de"},
+		nil,
+		"",
+		nil,
+		[]string{"GUESTOO_PW=POST /auth"},
+	)
+	require.NoError(t, err)
+	require.Contains(t, secrets, "GUESTOO_PW")
+	assert.Equal(t, []string{"POST /auth"}, secrets["GUESTOO_PW"].ReplaceInBody)
+}
+
+func TestParseRunSecretsRejectsInvalidBodyTarget(t *testing.T) {
+	// "POST" alone is not a valid "METHOD PATH-REGEX" target.
+	_, err := parseRunSecrets(
+		[]string{"GUESTOO_PW=s3cr3t@app.guestoo.de"},
+		nil,
+		"",
+		nil,
+		[]string{"GUESTOO_PW=POST"},
+	)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrInvalidSecret)
+}
+
+func TestParseRunSecretsRejectsBodyTargetForUnknownSecret(t *testing.T) {
+	_, err := parseRunSecrets(nil, nil, "", nil, []string{"NOSUCH=POST /auth"})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrInvalidSecret)
+	assert.Contains(t, err.Error(), "unknown secret")
+}
+
+func TestLoadSecretsFilePreservesReplaceInBodyAndValueFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "secrets.json")
+	payload := map[string]map[string]any{
+		"GUESTOO_PW": {
+			"value":           "s3cr3t",
+			"value_file":      "/host/only/pw",
+			"hosts":           []string{"app.guestoo.de"},
+			"replace_in_body": []string{"POST /auth"},
+		},
+	}
+	data, err := json.Marshal(payload)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, data, 0644))
+
+	secrets, err := loadSecretsFile(path)
+	require.NoError(t, err)
+	require.Contains(t, secrets, "GUESTOO_PW")
+	assert.Equal(t, []string{"POST /auth"}, secrets["GUESTOO_PW"].ReplaceInBody,
+		"replace_in_body must survive loadSecretsFile (regression for the field-drop fix)")
+	assert.Equal(t, "/host/only/pw", secrets["GUESTOO_PW"].ValueFile,
+		"value_file must survive loadSecretsFile")
+	assert.Equal(t, []string{"app.guestoo.de"}, secrets["GUESTOO_PW"].Hosts)
+}
+
+func TestParseRunSecretsValidatesBodyTargetFromFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "secrets.json")
+	payload := map[string]map[string]any{
+		"GUESTOO_PW": {
+			"value":           "s3cr3t",
+			"hosts":           []string{"app.guestoo.de"},
+			"replace_in_body": []string{"POST"}, // invalid target
+		},
+	}
+	data, err := json.Marshal(payload)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, data, 0644))
+
+	_, err = parseRunSecrets(nil, nil, path, nil, nil)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrInvalidSecret)
 }
