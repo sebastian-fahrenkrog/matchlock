@@ -349,7 +349,9 @@ func (e *Engine) responseMatchers(host string) []*secretMatcher {
 			continue
 		}
 		value := e.resolveValue(name, secret)
-		if value == "" {
+		// Too short to mask safely (OnRequest also refuses to send such a value,
+		// so there is nothing to reflect): skip rather than corrupt responses.
+		if len(value) < api.MinBodySecretValueLen {
 			continue
 		}
 		if m := e.valueMatcher(value, secret.Placeholder); m != nil {

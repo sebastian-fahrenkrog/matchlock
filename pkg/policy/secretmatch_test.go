@@ -10,7 +10,6 @@ import (
 	"testing"
 	"unicode/utf16"
 
-	"github.com/jingkaihe/matchlock/pkg/api"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -300,7 +299,10 @@ func randEncode(value string, fam int, rng *rand.Rand) string {
 }
 
 func TestSecretMatcher_PropertyRandomSpellings(t *testing.T) {
-	rng := rand.New(rand.NewSource(1))
+	// Fixed seed for reproducibility; it is printed on any failure so the exact
+	// case can be replayed.
+	const seed int64 = 1
+	rng := rand.New(rand.NewSource(seed))
 	alphabet := []rune(`abcXYZ0&=+%/~<>"' äöüß`)
 	randStr := func(n int) string {
 		rs := make([]rune, n)
@@ -310,7 +312,7 @@ func TestSecretMatcher_PropertyRandomSpellings(t *testing.T) {
 		return string(rs)
 	}
 	for iter := 0; iter < 3000; iter++ {
-		value := randStr(6 + rng.Intn(14))
+		value := randStr(8 + rng.Intn(14)) // at least the body-secret floor
 		e, ph := bodySecretEngine(t, value, "POST /post")
 		m := e.valueMatcher(value, ph)
 		require.NotNil(t, m)
@@ -330,12 +332,88 @@ func TestSecretMatcher_PropertyRandomSpellings(t *testing.T) {
 			}
 		}
 		got := string(m.maskAll([]byte(pre + enc + post)))
-		require.Equalf(t, pre+ph+post, got, "fam=%d value=%q enc=%q", fam, value, enc)
+		require.Equalf(t, pre+ph+post, got, "seed=%d iter=%d fam=%d value=%q enc=%q", seed, iter, fam, value, enc)
 		// control: text without the value is unchanged
 		ctrl := pre + post
 		if !strings.Contains(ctrl, value) {
-			require.Equalf(t, ctrl, string(m.maskAll([]byte(ctrl))), "control changed for value=%q", value)
+			require.Equalf(t, ctrl, string(m.maskAll([]byte(ctrl))), "seed=%d iter=%d control changed for value=%q", seed, iter, value)
 		}
+	}
+}
+
+func TestSecretMatcher_DeepJSONNesting(t *testing.T) {
+	value := `p&ss/wörd"x` // contains / (PHP \/) and non-ASCII (ensure_ascii)
+	e, ph := bodySecretEngine(t, value, "POST /post")
+	m := e.valueMatcher(value, ph)
+	require.NotNil(t, m)
+	for depth := 2; depth <= 4; depth++ {
+		py := value
+		php := value
+		for i := 0; i < depth; i++ {
+			py = refPyJSON(py)
+			php = refPhpJSON(php)
+		}
+		pyOut := string(m.maskAll([]byte("A[" + py + "]B")))
+		assert.NotContainsf(t, pyOut, value, "python ensure_ascii depth %d", depth)
+		assert.Containsf(t, pyOut, ph, "python ensure_ascii depth %d", depth)
+		phpOut := string(m.maskAll([]byte("A[" + php + "]B")))
+		assert.NotContainsf(t, phpOut, value, "php \\/ depth %d", depth)
+		assert.Containsf(t, phpOut, ph, "php \\/ depth %d", depth)
+	}
+}
+
+func TestSecretMatcher_Base64OfEncodedForms(t *testing.T) {
+	// A value with " and \ , base64'd in its JSON-escaped form (what a server that
+	// base64s a JSON token emits).
+	value := `a"b\c/d-value`
+	e, ph := bodySecretEngine(t, value, "POST /post")
+	m := e.valueMatcher(value, ph)
+	require.NotNil(t, m)
+	jsonForm := refOurInnerJSON(value) // a\"b\\c/d-value
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.URLEncoding} {
+		blob := enc.EncodeToString([]byte(jsonForm))
+		out := string(m.maskAll([]byte("x" + blob + "y")))
+		assert.Containsf(t, out, ph, "base64 of JSON form not masked: blob=%q", blob)
+	}
+}
+
+func TestSecretMatcher_Base64BoundaryMasked(t *testing.T) {
+	value := `p&ss wörd"x`
+	e, ph := bodySecretEngine(t, value, "POST /post")
+	m := e.valueMatcher(value, ph)
+	require.NotNil(t, m)
+	for _, prefix := range []string{"user:", "u:", "abc", ""} {
+		blob := base64.StdEncoding.EncodeToString([]byte(prefix + value))
+		out := string(m.maskAll([]byte("<<" + blob + ">>")))
+		firstValChar := (8 * len(prefix)) / 6 // first base64 char carrying any value bit
+		valueRegion := blob[firstValChar:]
+		assert.NotContainsf(t, out, valueRegion, "value region (incl. boundary char) must be masked, prefix=%q blob=%q out=%q", prefix, blob, out)
+		assert.Contains(t, out, ph)
+	}
+}
+
+// A value ending or starting with "&" reflected as an HTML entity must be masked
+// in full (across family boundaries), leaving no "#x26;" / "amp;" tail.
+func TestSecretMatcher_CrossFamilyBoundaries(t *testing.T) {
+	cases := []struct {
+		name    string
+		value   string
+		reflect func(string) string
+	}{
+		{"trailing & as &#38;", "my-secret-&", func(s string) string { return strings.TrimSuffix(s, "&") + "&#38;" }},
+		{"trailing & as &amp;", "my-secret-&", func(s string) string { return strings.TrimSuffix(s, "&") + "&amp;" }},
+		{"leading & as &#x26;", "&-my-secret", func(s string) string { return "&#x26;" + strings.TrimPrefix(s, "&") }},
+		{"trailing \\ as JSON \\\\", "my-secret-\\", func(s string) string { return strings.TrimSuffix(s, "\\") + "\\\\" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e, ph := bodySecretEngine(t, tc.value, "POST /post")
+			m := e.valueMatcher(tc.value, ph)
+			require.NotNil(t, m)
+			in := "PRE[" + tc.reflect(tc.value) + "]POST"
+			out := string(m.maskAll([]byte(in)))
+			assert.Equal(t, "PRE["+ph+"]POST", out, "reflected=%q", tc.reflect(tc.value))
+		})
 	}
 }
 

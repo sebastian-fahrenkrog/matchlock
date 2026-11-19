@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf16"
@@ -394,45 +393,91 @@ func htmlCanon(v string) []string {
 // ---------------------------------------------------------------------------
 // Base64 (requirement 2): find the value's Base64 at every 3-byte alignment, in
 // the standard and URL-safe alphabets, so it is caught inside a larger encoded
-// blob (base64("user:secret"), a JSON document, ...).
+// blob (base64("user:secret"), a JSON document). A base64Pattern is the run of
+// characters fully determined by the value (`middle`) plus the two boundary
+// characters that share bits with the neighbours: those are matched as a
+// character class (`lead`/`tail`) and masked too, so no partial value bits leak.
 // ---------------------------------------------------------------------------
 
-func base64Infixes(value string) []string {
-	v := []byte(value)
+type base64Pattern struct {
+	middle  []byte
+	lead    [256]bool
+	tail    [256]bool
+	hasLead bool
+	hasTail bool
+}
+
+const (
+	b64StdAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	b64URLAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+)
+
+// base64PatternsFor builds the patterns matching v (raw bytes) encoded at each
+// 3-byte alignment, in both alphabets.
+func base64PatternsFor(v []byte) []base64Pattern {
 	if len(v) == 0 {
 		return nil
 	}
+	var out []base64Pattern
 	seen := make(map[string]struct{})
-	var out []string
-	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.URLEncoding} {
-		e := enc.WithPadding(base64.NoPadding)
+	for _, alpha := range []string{b64StdAlphabet, b64URLAlphabet} {
+		enc := base64.NewEncoding(alpha).WithPadding(base64.NoPadding)
 		for a := 0; a < 3; a++ {
-			iMin := (8*a + 5) / 6        // first char whose bits are all value bits
-			iMax := (8*(a+len(v)))/6 - 1 // last char whose bits are all value bits
-			if iMax < iMin {
+			p, ok := computeBase64Pattern(v, alpha, enc, a)
+			if !ok {
 				continue
 			}
-			buf := make([]byte, a+len(v)+2) // 2 trailing filler bytes to flush iMax
-			copy(buf[a:], v)
-			s := e.EncodeToString(buf)
-			if iMax >= len(s) {
-				iMax = len(s) - 1
-			}
-			if iMin > iMax {
+			key := alpha[62:] + "\x00" + string(p.middle)
+			if _, dup := seen[key]; dup {
 				continue
 			}
-			frag := s[iMin : iMax+1]
-			if len(frag) < minLiteralPattern {
-				continue
-			}
-			if _, ok := seen[frag]; ok {
-				continue
-			}
-			seen[frag] = struct{}{}
-			out = append(out, frag)
+			seen[key] = struct{}{}
+			out = append(out, p)
 		}
 	}
 	return out
+}
+
+func computeBase64Pattern(v []byte, alpha string, enc *base64.Encoding, a int) (base64Pattern, bool) {
+	L := len(v)
+	iMin := (8*a + 5) / 6      // ceil(8a/6): first char with only value bits
+	iMax := (8*(a+L))/6 - 1    // floor(8(a+L)/6)-1: last char with only value bits
+	buf := make([]byte, a+L+2) // trailing filler so iMax is produced
+	copy(buf[a:], v)
+	s := enc.EncodeToString(buf)
+	if iMax >= len(s) {
+		iMax = len(s) - 1
+	}
+	if iMax < iMin || iMax-iMin+1 < minLiteralPattern {
+		return base64Pattern{}, false
+	}
+	p := base64Pattern{middle: []byte(s[iMin : iMax+1])}
+	// Leading boundary char (shares bits with the preceding byte): present when
+	// the value does not start on a char boundary.
+	if (8*a)%6 != 0 {
+		leadIdx := iMin - 1
+		fillerBits := 8*a - 6*leadIdx
+		vbits := 6 - fillerBits
+		top := v[0] >> (8 - vbits) // top vbits of v[0]
+		for fill := 0; fill < (1 << fillerBits); fill++ {
+			idx := (byte(fill) << vbits) | top
+			p.lead[alpha[idx&0x3F]] = true
+		}
+		p.hasLead = true
+	}
+	// Trailing boundary char (shares bits with the following byte).
+	if (8*(a+L))%6 != 0 {
+		tailIdx := iMax + 1
+		vbits := 8*(a+L) - 6*tailIdx
+		fillerBits := 6 - vbits
+		low := v[L-1] & ((1 << vbits) - 1) // low vbits of v[L-1]
+		for fill := 0; fill < (1 << fillerBits); fill++ {
+			idx := (low << fillerBits) | byte(fill)
+			p.tail[alpha[idx&0x3F]] = true
+		}
+		p.hasTail = true
+	}
+	return p, true
 }
 
 // latin1Bytes returns the value's raw single-byte-per-rune form when every rune
@@ -462,9 +507,10 @@ func latin1Bytes(value string) ([]byte, bool) {
 // ---------------------------------------------------------------------------
 
 type secretMatcher struct {
-	re          *regexp.Regexp // anchored (\A...), run only at prefilter candidates
-	firstByte   [256]bool      // possible first bytes of a match (regex prefilter)
-	literals    [][]byte       // raw byte patterns regexp cannot target (Latin-1, Base64)
+	re          *regexp.Regexp  // anchored (\A...), leftmost-longest, run at candidates
+	firstByte   [256]bool       // possible first bytes of any match (prefilter)
+	literals    [][]byte        // raw byte patterns regexp cannot target (Latin-1)
+	b64         []base64Pattern // Base64 of the value and its encoded forms
 	placeholder []byte
 	maxLen      int
 	reSize      int // compiled-pattern length, for diagnostics/tests
@@ -506,7 +552,6 @@ func buildSecretMatcher(value, placeholder string) *secretMatcher {
 			alts = append(alts, encodeValueFull(s, outer))
 		}
 	}
-	addOuter(jsonCanon(value), jsonEncodeRune) // JSON in JSON (httpbin "data")
 	addOuter(urlCanon(value), jsonEncodeRune)  // URL in JSON
 	addOuter(htmlCanon(value), jsonEncodeRune) // HTML entity in JSON
 	addOuter(jsonCanon(value), htmlEncodeRune) // JSON in HTML
@@ -515,44 +560,96 @@ func buildSecretMatcher(value, placeholder string) *secretMatcher {
 	// server's, so give both full spelling freedom. URL's per-character encoding
 	// is small, so the compiled program stays modest.
 	alts = append(alts, encodeNode(encodeValueFull(value, urlEncodeRune), urlEncodeRune))
-	// Deeper JSON nesting (JSON-in-JSON-in-JSON and one more): repeated server-
-	// side re-serialization is consistent, so a single canonical inner chain --
-	// not the full product of inner spellings -- plus a full structural outer
-	// layer covers it while keeping the program small. Depth 4 is the ceiling;
-	// beyond it a login reflection is not realistic and the request side is
-	// fail-closed.
-	chain := jsonEscapeGo(value, false) // one canonical inner layer (depth 2 is above)
-	for depth := 3; depth <= 4; depth++ {
-		chain = jsonEscapeGo(chain, false)
-		addOuter([]string{chain, asciiFold(chain, false)}, jsonEncodeRune)
+	// JSON nested up to four layers deep. A server re-serializes consistently, so
+	// at each inner layer one of a few canonical serializers is applied (each a
+	// single concrete string, not the product of per-character spellings); the
+	// outermost, server-controlled layer gets full spelling freedom. The
+	// serializers differ exactly where frameworks differ -- non-ASCII kept literal
+	// (Go) vs. \uXXXX (Python/PHP ensure_ascii), HTML-escaped (Go/.NET), and `/`
+	// as `\/` (PHP) -- so Python ensure_ascii and PHP `\/` are caught at every
+	// depth, not only depth 2.
+	jsonSerializers := []func(string) string{
+		func(s string) string { return jsonEscapeGo(s, false) },                                                  // Go, non-ASCII literal
+		func(s string) string { return jsonEscapeGo(s, true) },                                                   // Go, HTML-escaped
+		func(s string) string { return asciiFold(jsonEscapeGo(s, false), false) },                                // Python ensure_ascii
+		func(s string) string { return asciiFold(jsonEscapeGo(s, true), false) },                                 // .NET-style HTML+ascii
+		func(s string) string { return asciiFold(strings.ReplaceAll(jsonEscapeGo(s, false), "/", `\/`), false) }, // PHP json_encode
+	}
+	for _, ser := range jsonSerializers {
+		chain := value
+		for depth := 2; depth <= 4; depth++ {
+			chain = ser(chain) // value serialized (depth-1) times
+			alts = append(alts, encodeValueFull(chain, jsonEncodeRune))
+		}
 	}
 
 	root := malt(alts...)
 	var b strings.Builder
 	root.writeRegex(&b)
 	pattern := b.String()
-	// Anchored (\A): the matcher is run only at prefilter candidate positions and
-	// must match exactly there, so it is anchored to the start of the window given
-	// to it. Leftmost-first (not Longest): the bytes at a position determine how
-	// the value is spelled there, so there is no length ambiguity to resolve, and
-	// leftmost-first compiles to a faster program.
+	// Anchored (\A), leftmost-longest: the matcher is run only at prefilter
+	// candidate positions and must match exactly there. Longest makes it take the
+	// full encoding of the final character even when a shorter family would also
+	// match its literal form there (otherwise a trailing "&" written as "&#x26;"
+	// would mask only "&" and leave "#x26;" behind), across all families.
 	re := regexp.MustCompile(`\A(?:` + pattern + `)`)
+	re.Longest()
 
 	var firstByte [256]bool
 	root.addFirstBytes(&firstByte)
 
 	maxLen := root.maxBytes()
 
+	// Latin-1 raw bytes (a legacy-charset response) cannot be targeted by regexp.
 	var literals [][]byte
 	if lat, ok := latin1Bytes(value); ok && len(lat) >= minLiteralPattern {
 		literals = append(literals, lat)
 	}
-	for _, frag := range base64Infixes(value) {
-		literals = append(literals, []byte(frag))
+
+	// Base64 of the raw value and of its canonical encoded forms (so base64 of a
+	// JSON/URL-escaped value is caught too, including when the value contains " or
+	// \). Each pattern's first byte and the longest boundary feed the prefilter
+	// and the hold-back window.
+	b64forms := [][]byte{[]byte(value)}
+	for _, f := range jsonCanon(value) {
+		b64forms = append(b64forms, []byte(f))
 	}
+	for _, f := range urlCanon(value) {
+		b64forms = append(b64forms, []byte(f))
+	}
+	var b64 []base64Pattern
+	b64seen := make(map[string]struct{})
+	for _, f := range b64forms {
+		for _, p := range base64PatternsFor(f) {
+			k := string(p.middle)
+			if _, dup := b64seen[k]; dup {
+				continue
+			}
+			b64seen[k] = struct{}{}
+			b64 = append(b64, p)
+		}
+	}
+
+	// Prefilter first bytes: regex starts, Latin-1 literal start, Base64 middle
+	// start (boundary chars are reached by looking back from the middle, so they
+	// need not be prefilter starts).
 	for _, lit := range literals {
+		firstByte[lit[0]] = true
 		if len(lit) > maxLen {
 			maxLen = len(lit)
+		}
+	}
+	for i := range b64 {
+		firstByte[b64[i].middle[0]] = true
+		span := len(b64[i].middle)
+		if b64[i].hasLead {
+			span++
+		}
+		if b64[i].hasTail {
+			span++
+		}
+		if span > maxLen {
+			maxLen = span
 		}
 	}
 
@@ -560,113 +657,85 @@ func buildSecretMatcher(value, placeholder string) *secretMatcher {
 		re:          re,
 		firstByte:   firstByte,
 		literals:    literals,
+		b64:         b64,
 		placeholder: []byte(placeholder),
 		maxLen:      maxLen,
 		reSize:      len(pattern),
 	}
 }
 
-type span struct{ start, end int }
-
-// findSpans returns the byte ranges in buf that match the value (regexp plus
-// literal patterns), merged into a non-overlapping, left-to-right set (earliest
-// start wins, longest on a tie).
-func (m *secretMatcher) findSpans(buf []byte) []span {
-	var spans []span
-	// Regex matches: skip to the next possible first byte (cheap), then run the
-	// anchored regex over a bounded window. Most positions fail the byte test, so
-	// the expensive regex runs rarely -- the per-byte cost stays low.
-	if m.re != nil {
-		for i := 0; i < len(buf); {
-			if !m.firstByte[buf[i]] {
-				i++
-				continue
-			}
-			end := i + m.maxLen
-			if end > len(buf) {
-				end = len(buf)
-			}
-			loc := m.re.FindIndex(buf[i:end])
-			if loc != nil && loc[0] == 0 && loc[1] > 0 {
-				spans = append(spans, span{i, i + loc[1]})
-				i += loc[1]
-				continue
-			}
-			i++
-		}
+// matchAt returns the longest match of the value starting at (or, for a Base64
+// left boundary, just before) position i in buf, as a [start,end) span. A match
+// is tried only at prefilter candidates. start may be i-1 when a Base64 leading
+// boundary character precedes the middle and has not yet been emitted
+// (start >= emitFrom guarantees that).
+func (m *secretMatcher) matchAt(buf []byte, i, emitFrom int) (start, end int, ok bool) {
+	start, end = i, i
+	// Regex (anchored, leftmost-longest) over a bounded window.
+	hi := i + m.maxLen
+	if hi > len(buf) {
+		hi = len(buf)
 	}
+	if loc := m.re.FindIndex(buf[i:hi]); loc != nil && loc[0] == 0 && loc[1] > 0 {
+		end, ok = i+loc[1], true
+	}
+	// Latin-1 raw-byte literals.
 	for _, lit := range m.literals {
-		from := 0
-		for {
-			i := bytes.Index(buf[from:], lit)
-			if i < 0 {
-				break
-			}
-			start := from + i
-			spans = append(spans, span{start, start + len(lit)})
-			from = start + 1
+		if bytes.HasPrefix(buf[i:], lit) && i+len(lit) > end {
+			start, end, ok = i, i+len(lit), true
 		}
 	}
-	if len(spans) <= 1 {
-		return spans
-	}
-	sort.Slice(spans, func(i, j int) bool {
-		if spans[i].start != spans[j].start {
-			return spans[i].start < spans[j].start
-		}
-		return spans[i].end > spans[j].end
-	})
-	out := spans[:0]
-	lastEnd := -1
-	for _, s := range spans {
-		if s.start < lastEnd {
+	// Base64, with optional boundary characters.
+	for k := range m.b64 {
+		p := &m.b64[k]
+		if !bytes.HasPrefix(buf[i:], p.middle) {
 			continue
 		}
-		out = append(out, s)
-		lastEnd = s.end
+		s, e := i, i+len(p.middle)
+		if p.hasLead && i-1 >= emitFrom && p.lead[buf[i-1]] {
+			s = i - 1
+		}
+		if p.hasTail && e < len(buf) && p.tail[buf[e]] {
+			e++
+		}
+		if e-s > end-start {
+			start, end, ok = s, e, true
+		}
 	}
-	return out
+	return start, end, ok
 }
 
-// maskRegion masks matches in buf, committing output up to a point that leaves a
-// hold-back window of (maxLen-1) bytes so a match straddling the next read is not
-// split -- unless eof, when everything is flushed. Returns the masked output and
-// how many bytes of buf were consumed.
-func (m *secretMatcher) maskRegion(buf []byte, eof bool) (out []byte, consumed int) {
-	limit := len(buf)
-	if !eof {
-		limit = len(buf) - (m.maxLen - 1)
-		if limit <= 0 {
-			return nil, 0
+// scan masks buf left-to-right. It runs the matcher only at prefilter candidate
+// bytes and, when !eof, stops at the first candidate whose match window is not
+// yet fully buffered, returning how many leading bytes were processed so the
+// caller can drop them (processed bytes are never re-scanned). At eof everything
+// is flushed.
+func (m *secretMatcher) scan(buf []byte, eof bool) (out []byte, consumed int) {
+	emitFrom, i := 0, 0
+	for i < len(buf) {
+		if !m.firstByte[buf[i]] {
+			i++
+			continue
 		}
-	}
-	spans := m.findSpans(buf)
-	pos := 0
-	for _, s := range spans {
-		if !eof && s.start >= limit {
-			break
+		if !eof && i+m.maxLen > len(buf) {
+			break // match window may extend past the buffer; wait for more
 		}
-		out = append(out, buf[pos:s.start]...)
-		out = append(out, m.placeholder...)
-		pos = s.end
+		s, e, ok := m.matchAt(buf, i, emitFrom)
+		if ok {
+			out = append(out, buf[emitFrom:s]...)
+			out = append(out, m.placeholder...)
+			i, emitFrom = e, e
+			continue
+		}
+		i++
 	}
-	end := limit
-	if pos > end {
-		end = pos
-	}
-	if eof {
-		end = len(buf)
-	}
-	if end > pos {
-		out = append(out, buf[pos:end]...)
-		pos = end
-	}
-	return out, pos
+	out = append(out, buf[emitFrom:i]...)
+	return out, i
 }
 
 // maskAll masks every occurrence in a fully-buffered slice.
 func (m *secretMatcher) maskAll(buf []byte) []byte {
-	out, _ := m.maskRegion(buf, true)
+	out, _ := m.scan(buf, true)
 	return out
 }
 
@@ -681,6 +750,7 @@ type maskingReader struct {
 	matcher *secretMatcher
 	buf     []byte
 	out     []byte
+	rbuf    []byte // reused read buffer, so a Read does not allocate per call
 	eof     bool
 	onEOF   func()
 }
@@ -709,10 +779,12 @@ func (r *maskingReader) Read(p []byte) (int, error) {
 			return 0, io.EOF
 		}
 		if !r.eof {
-			tmp := make([]byte, 32*1024)
-			n, err := r.src.Read(tmp)
+			if r.rbuf == nil {
+				r.rbuf = make([]byte, 32*1024)
+			}
+			n, err := r.src.Read(r.rbuf)
 			if n > 0 {
-				r.buf = append(r.buf, tmp[:n]...)
+				r.buf = append(r.buf, r.rbuf[:n]...)
 			}
 			if err == io.EOF {
 				r.eof = true
@@ -720,9 +792,15 @@ func (r *maskingReader) Read(p []byte) (int, error) {
 				return 0, err
 			}
 		}
-		masked, consumed := r.matcher.maskRegion(r.buf, r.eof)
-		if consumed > 0 {
+		// Scan only the buffered bytes; scan() processes a prefix and reports how
+		// much was consumed, retaining only an unresolved tail (from the first
+		// candidate whose window is incomplete). Processed bytes are dropped, so
+		// nothing is re-scanned as the stream grows.
+		masked, consumed := r.matcher.scan(r.buf, r.eof)
+		if len(masked) > 0 {
 			r.out = append(r.out, masked...)
+		}
+		if consumed > 0 {
 			r.buf = r.buf[consumed:]
 		}
 	}

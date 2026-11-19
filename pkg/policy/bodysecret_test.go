@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -143,7 +145,7 @@ func TestEngine_OnRequest_OversizeBodyRefused(t *testing.T) {
 }
 
 func TestEngine_OnRequest_ForcesIdentityAndStripsWSExtensions(t *testing.T) {
-	e, ph := bodySecretEngine(t, "pw", "POST /auth")
+	e, ph := bodySecretEngine(t, "s3cr3tpassw0rd", "POST /auth")
 	req := bodyReq("POST", "/auth/", "application/x-www-form-urlencoded", "password="+ph)
 	req.Header.Set("Accept-Encoding", "gzip, br")
 	req.Header.Set("Sec-WebSocket-Extensions", "permessage-deflate")
@@ -204,6 +206,34 @@ func TestEngine_OnRequest_TextPlainWithoutPlaceholderPasses(t *testing.T) {
 	assert.Equal(t, body, string(got), "a non-secret body must pass through unchanged")
 }
 
+// A too-short inline body-secret value is refused at substitution time (so the
+// real value never leaves), covering the case ValidateSecretBodyTargets catches
+// at config time from the engine side as well.
+func TestEngine_OnRequest_ShortInlineValueRefused(t *testing.T) {
+	e, ph := bodySecretEngine(t, "short", "POST /auth") // 5 bytes < floor (8)
+	req := bodyReq("POST", "/auth/", "application/x-www-form-urlencoded", "password="+ph)
+	_, err := e.OnRequest(req, "app.guestoo.de")
+	require.ErrorIs(t, err, api.ErrBodyReplace)
+}
+
+// A file-backed body-secret whose value is too short is refused at request time
+// -- the floor holds for every source, not only inline values (which Validate
+// checks).
+func TestEngine_OnRequest_ShortFileValueRefused(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pw")
+	require.NoError(t, os.WriteFile(path, []byte("tiny"), 0o600)) // 4 bytes < floor
+	e := NewEngine(&api.NetworkConfig{
+		Secrets: map[string]api.Secret{
+			"PW": {ValueFile: path, Hosts: []string{"app.guestoo.de"}, ReplaceInBody: []string{"POST /auth"}},
+		},
+	})
+	ph := e.GetPlaceholder("PW")
+	req := bodyReq("POST", "/auth/", "application/x-www-form-urlencoded", "password="+ph)
+	_, err := e.OnRequest(req, "app.guestoo.de")
+	require.ErrorIs(t, err, api.ErrBodyReplace)
+}
+
 func TestEngine_OnResponse_MasksAllReflectedForms(t *testing.T) {
 	value := "p&ss wörd"
 	e, ph := bodySecretEngine(t, value, "POST /auth")
@@ -229,7 +259,7 @@ func TestEngine_OnResponse_MasksAllReflectedForms(t *testing.T) {
 }
 
 func TestEngine_OnResponse_MasksGzip(t *testing.T) {
-	value := "sekret"
+	value := "sekret-value-42"
 	e, ph := bodySecretEngine(t, value, "POST /auth")
 	var buf bytes.Buffer
 	gw := gzip.NewWriter(&buf)
@@ -271,7 +301,7 @@ func TestEngine_OnResponse_MasksSSEAcrossBoundaries(t *testing.T) {
 }
 
 func TestEngine_OnResponse_UndecodableEncodingRefused(t *testing.T) {
-	e, _ := bodySecretEngine(t, "sekret", "POST /auth")
+	e, _ := bodySecretEngine(t, "sekretvalue", "POST /auth") // >= floor so masking is active
 	resp := &http.Response{
 		StatusCode:    200,
 		ProtoMajor:    1,

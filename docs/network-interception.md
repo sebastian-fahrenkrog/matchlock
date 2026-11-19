@@ -245,25 +245,49 @@ construction — none is enumerated.
 Layers compose: a value URL-encoded then reflected inside JSON, the httpbin
 `data` field (the request body JSON-escaped a second time, so the value is
 **double**-escaped), a value in an HTML attribute inside JSON, double
-URL-encoding (`%2526`), and JSON nested up to four layers deep. Inner layers use
-the deterministic encodings matchlock or a serializer produce; the outermost,
-server-controlled layer gets the full per-character freedom above. Base64 of the
-value (standard and URL-safe alphabets, padded or not, at all three byte
-alignments) is matched too, so it is caught inside a larger Base64 blob such as
-`base64("user:secret")`.
+URL-encoding (`%2526`), and JSON nested up to **four** layers deep. For nesting,
+each inner layer applies one of a few canonical serializers — non-ASCII kept
+literal (Go) or as `\uXXXX` (Python/PHP `ensure_ascii`), HTML-escaped (Go/.NET),
+and `/` as `\/` (PHP) — and the outermost, server-controlled layer gets the full
+per-character freedom above. So Python `ensure_ascii` and PHP `\/` are caught at
+every depth, not only at depth 2. Base64 of the value **and of its JSON/URL
+forms** (standard and URL-safe alphabets, padded or not, at all three byte
+alignments) is matched, so it is caught inside a larger Base64 blob such as
+`base64("user:secret")`; the two boundary characters that share bits with the
+neighbouring bytes are matched as a character class and masked too, so no partial
+value bits leak.
 
-A short value would match unrelated bytes and corrupt responses, so an inline
-body-replacement value must be at least 4 bytes (`ErrInvalidConfig`); a
-high-entropy value well above that is strongly recommended. File-backed values
-are read at runtime and not checked at config time — the same floor applies by
-convention.
+A short value would match unrelated bytes and corrupt responses, so a
+body-replacement value must be at least 8 bytes. Inline values are rejected at
+config time (`ErrInvalidConfig`); a file-backed value (read at request time) is
+refused at substitution time (`ErrBodyReplace`, so the real value never leaves),
+so the floor holds for every source. A high-entropy value well above 8 bytes is
+recommended: 8 bytes of base64-like entropy keeps the expected false matches in
+1 MiB of random text below ~10⁻⁶ (a 3-byte value hit ~4 times in 1 MiB in
+testing).
 
 **Cost:** the matcher is compiled once per secret value and cached. A first-byte
-prefilter skips positions that cannot start a match, so masking a typical
-HTML/JSON response runs at roughly 0.8–1.2 GB/s; a pathological body that is
-almost entirely pattern-starter bytes (`&`, `%`, `\`) is the worst case at about
-20 MB/s. The streaming reader holds back a window the length of the longest
-possible match so a value spanning a read boundary is still caught.
+prefilter skips positions that cannot start a match, and the streaming reader
+scans only newly arrived bytes (plus the unresolved tail), not the whole
+hold-back window on every read, so small reads no longer re-scan and the cost
+stays linear in the body size. Numbers below are from the in-repo
+`BenchmarkMask*` benchmarks run on the development sandbox (ARM Linux, Go 1.27);
+the production Mac differs, so re-run them there to confirm — run
+`go test -run '^$' -bench BenchmarkMask -benchmem ./pkg/policy/`:
+
+- buffered 1 MiB: realistic HTML ~127 MB/s, realistic JSON ~131 MB/s, a mixed
+  adversarial body (`&amp; %20 ä abc/def …`) ~21 MB/s;
+- streamed 1 MiB of HTML: ~47 MB/s at 1-byte reads, ~100 MB/s at 16-byte reads,
+  ~116 MB/s at 4 KiB reads;
+- the pathological worst case — a body made only of the value's own characters,
+  or only of pattern-starter bytes (`&`, `%`, `\`) — is bounded at ~1–2.5 MB/s
+  (every byte is a prefilter candidate, so the regexp runs at every position; it
+  is linear, not minutes-per-MiB). Before this change the streaming path
+  re-scanned the whole retained window on every read; the native Mac review
+  measured that at 188–582 s for 10 MiB at 1-byte reads (~0.02–0.05 MB/s).
+
+The streaming reader holds back a window the length of the longest possible match
+so a value spanning a read boundary is still caught.
 
 To make masking reliable the proxy, on requests to these hosts, forces
 `Accept-Encoding: identity` and strips `Sec-WebSocket-Extensions` (so WebSocket
@@ -309,9 +333,11 @@ always requires the server to reflect the real value in a shape below:
   into, a gzip member nested inside an otherwise identity response.
 - **Split reflections**: a value broken across non-contiguous bytes (two
   WebSocket frames, or interleaved with markup).
-- **Mixed inner spellings in a deep nest**: inner layers assume a deterministic
-  serializer; a server that varies spelling at an *inner* layer (not the
-  outermost) of a 3+ deep nest may slip a form through.
+- **Inconsistent inner spellings in a deep nest**: each inner layer of a nest is
+  assumed to use one consistent serializer (the common cases — all Go, all
+  Python `ensure_ascii`, all PHP — are covered); a 3+ deep nest that mixes
+  *different* serializers between inner layers, or nests more than four deep, may
+  slip a form through.
 
 These are inherent to masking reflected bytes. The design leans on them being
 unusual for a login flow and on the value never being in the VM to begin with.

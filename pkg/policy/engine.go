@@ -311,6 +311,17 @@ func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error
 				return nil, errx.With(api.ErrBodyReplace, ": compressed body to %s %s cannot be vetted for secret %q",
 					req.Method, cleanRequestPath(req), name)
 			case pending.substitutable():
+				if !pending.containsPlaceholder(secret.Placeholder) {
+					break // nothing to substitute; leave the body untouched
+				}
+				if len(value) < api.MinBodySecretValueLen {
+					// Too short for response masking to be safe (it would match
+					// unrelated bytes in the reply). Refuse to put it in the body so
+					// the real value never leaves -- the floor thus holds for every
+					// source, including a file-backed value read at request time.
+					return nil, errx.With(api.ErrBodyReplace, ": secret %q value is shorter than %d bytes; too short to mask safely in responses",
+						name, api.MinBodySecretValueLen)
+				}
 				if err := pending.substitute(secret.Placeholder, value); err != nil {
 					return nil, err
 				}
@@ -324,9 +335,10 @@ func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error
 					name, pending.describeType(), req.Method, cleanRequestPath(req))
 			}
 		} else if pending.containsPlaceholder(secret.Placeholder) {
-			// Allowed host, but no target admits this method/path: the
-			// placeholder in the body is refused like a header leak would be.
-			return nil, api.ErrSecretLeak
+			// Allowed host, but no body target admits this method/path. Name the
+			// real reason instead of the generic "unauthorized host".
+			return nil, errx.With(api.ErrSecretLeak, ": host %q allows secret %q but no body target admits %s %s",
+				host, name, req.Method, cleanRequestPath(req))
 		}
 	}
 

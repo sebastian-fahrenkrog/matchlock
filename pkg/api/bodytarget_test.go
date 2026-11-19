@@ -46,20 +46,21 @@ func TestValidateSecretBodyTargets(t *testing.T) {
 }
 
 func TestValidateSecretBodyTargets_MinValueLength(t *testing.T) {
-	// A short inline value for a body-replacement secret is rejected.
-	short := map[string]Secret{"PW": {Value: "ab", Hosts: []string{"x"}, ReplaceInBody: []string{"POST /auth"}}}
+	// A short inline value for a body-replacement secret is rejected (floor is 8).
+	short := map[string]Secret{"PW": {Value: "abcdefg", Hosts: []string{"x"}, ReplaceInBody: []string{"POST /auth"}}}
 	require.ErrorIs(t, ValidateSecretBodyTargets(short), ErrInvalidConfig)
 	require.ErrorIs(t, (&NetworkConfig{Secrets: short}).Validate(), ErrInvalidConfig)
 
 	// A value at the floor is accepted.
-	okLen := map[string]Secret{"PW": {Value: "abcd", Hosts: []string{"x"}, ReplaceInBody: []string{"POST /auth"}}}
+	okLen := map[string]Secret{"PW": {Value: "abcdefgh", Hosts: []string{"x"}, ReplaceInBody: []string{"POST /auth"}}}
 	require.NoError(t, ValidateSecretBodyTargets(okLen))
 
 	// A short value WITHOUT body replacement is unaffected.
 	noBody := map[string]Secret{"PW": {Value: "ab", Hosts: []string{"x"}}}
 	require.NoError(t, ValidateSecretBodyTargets(noBody))
 
-	// A file-backed body secret is not length-checked here (value read at runtime).
+	// A file-backed body secret is not length-checked here (value read at runtime;
+	// the engine refuses to substitute a too-short one at request time).
 	fileBacked := map[string]Secret{"PW": {ValueFile: "/tmp/x", Hosts: []string{"x"}, ReplaceInBody: []string{"POST /auth"}}}
 	require.NoError(t, ValidateSecretBodyTargets(fileBacked))
 }
