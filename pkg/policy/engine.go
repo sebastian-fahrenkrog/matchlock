@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -277,7 +278,14 @@ func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error
 		return nil, err
 	}
 
-	for name, secret := range e.config.Secrets {
+	// Secrets are visited in a fixed order (see secretOrder) and every check
+	// below reads the request as the guest sent it: the replacements are only
+	// collected here and applied in one pass at the end. Substituting secret by
+	// secret in map order would make the outcome depend on that order whenever
+	// one placeholder or value contains another.
+	var headerPairs []string
+	for _, name := range e.secretOrder() {
+		secret := e.config.Secrets[name]
 		if !e.isSecretAllowedForHost(name, host) {
 			if e.requestContainsPlaceholder(req, secret.Placeholder) {
 				return nil, api.ErrSecretLeak
@@ -296,7 +304,7 @@ func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error
 			// still ein leeres Credential einzusetzen.
 			continue
 		}
-		e.replaceInRequest(req, secret.Placeholder, value)
+		headerPairs = append(headerPairs, secret.Placeholder, value)
 
 		if len(e.bodyTargets[name]) == 0 {
 			continue
@@ -342,9 +350,28 @@ func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error
 		}
 	}
 
+	e.replaceInRequest(req, headerPairs)
 	pending.finalize(req)
 
 	return req, nil
+}
+
+// secretOrder returns the secret names with the longest placeholder first, ties
+// by name. Longest first means that where one placeholder is the beginning of
+// another, the longer one is the one recognised. The caller holds e.mu.
+func (e *Engine) secretOrder() []string {
+	names := make([]string, 0, len(e.config.Secrets))
+	for name := range e.config.Secrets {
+		names = append(names, name)
+	}
+	sort.Slice(names, func(i, j int) bool {
+		pi, pj := e.config.Secrets[names[i]].Placeholder, e.config.Secrets[names[j]].Placeholder
+		if len(pi) != len(pj) {
+			return len(pi) > len(pj)
+		}
+		return names[i] < names[j]
+	})
+	return names
 }
 
 func (e *Engine) OnResponse(resp *http.Response, req *http.Request, host string) (*http.Response, error) {
@@ -409,7 +436,12 @@ func (e *Engine) Redact(s string) string {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
-	for _, secret := range e.config.Secrets {
+	// One pass over all values, the longest first: replacing them one after the
+	// other in map order would let a value that is the beginning of another be
+	// replaced first and leave the rest of the longer one in the log.
+	type pair struct{ name, value, placeholder string }
+	var pairs []pair
+	for name, secret := range e.config.Secrets {
 		if secret.Placeholder == "" {
 			continue
 		}
@@ -424,9 +456,22 @@ func (e *Engine) Redact(s string) string {
 		if value == "" {
 			continue
 		}
-		s = strings.ReplaceAll(s, value, secret.Placeholder)
+		pairs = append(pairs, pair{name, value, secret.Placeholder})
 	}
-	return s
+	if len(pairs) == 0 {
+		return s
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		if len(pairs[i].value) != len(pairs[j].value) {
+			return len(pairs[i].value) > len(pairs[j].value)
+		}
+		return pairs[i].name < pairs[j].name
+	})
+	oldnew := make([]string, 0, 2*len(pairs))
+	for _, p := range pairs {
+		oldnew = append(oldnew, p.value, p.placeholder)
+	}
+	return strings.NewReplacer(oldnew...).Replace(s)
 }
 
 func (e *Engine) isSecretAllowedForHost(secretName, host string) bool {
@@ -473,30 +518,42 @@ func (e *Engine) requestContainsPlaceholder(req *http.Request, placeholder strin
 // and URL query params only. We intentionally skip the request body because the
 // body is processed by the remote server's application layer, which may log or
 // echo it back in responses — leaking the real secret into the VM.
-func (e *Engine) replaceInRequest(req *http.Request, placeholder, value string) {
+// replaceInRequest substitutes placeholders in headers and query. pairs lists
+// placeholder, value, placeholder, value, ... with the longest placeholder
+// first; all of them are replaced in one pass, so a value is never searched
+// for another secret's placeholder.
+func (e *Engine) replaceInRequest(req *http.Request, pairs []string) {
+	if len(pairs) == 0 {
+		return
+	}
+	plain := strings.NewReplacer(pairs...)
 	for key, values := range req.Header {
 		for i, v := range values {
-			if strings.Contains(v, placeholder) {
-				req.Header[key][i] = strings.ReplaceAll(v, placeholder, value)
+			if replaced := plain.Replace(v); replaced != v {
+				req.Header[key][i] = replaced
 				continue
 			}
-			if replaced, ok := replaceBasicAuthPlaceholder(v, placeholder, value); ok {
+			if replaced, ok := replaceBasicAuthPlaceholder(v, plain); ok {
 				req.Header[key][i] = replaced
 			}
 		}
 	}
 
-	if req.URL != nil {
-		if strings.Contains(req.URL.RawQuery, placeholder) {
-			// RawQuery is percent-encoded text: the real value must be URL-encoded
-			// as a query component, or a value with spaces/quotes/& etc. produces a
-			// malformed query (the observed 400). url.QueryEscape is a no-op for a
-			// token of unreserved characters, so existing tokens are unaffected,
-			// and the server percent-decodes the component back to the real value.
-			req.URL.RawQuery = strings.ReplaceAll(req.URL.RawQuery, placeholder, url.QueryEscape(value))
+	if req.URL != nil && req.URL.RawQuery != "" {
+		// RawQuery is percent-encoded text: the real value must be URL-encoded
+		// as a query component, or a value with spaces/quotes/& etc. produces a
+		// malformed query (the observed 400). url.QueryEscape is a no-op for a
+		// token of unreserved characters, so existing tokens are unaffected,
+		// and the server percent-decodes the component back to the real value.
+		escaped := make([]string, len(pairs))
+		for i, p := range pairs {
+			escaped[i] = p
+			if i%2 == 1 {
+				escaped[i] = url.QueryEscape(p)
+			}
 		}
+		req.URL.RawQuery = strings.NewReplacer(escaped...).Replace(req.URL.RawQuery)
 	}
-
 }
 
 func basicValueContainsPlaceholder(value, placeholder string) bool {
@@ -507,12 +564,15 @@ func basicValueContainsPlaceholder(value, placeholder string) bool {
 	return strings.Contains(decoded, placeholder)
 }
 
-func replaceBasicAuthPlaceholder(value, placeholder, replacement string) (string, bool) {
+func replaceBasicAuthPlaceholder(value string, pairs *strings.Replacer) (string, bool) {
 	decoded, ok := decodeBasicAuthHeader(value)
-	if !ok || !strings.Contains(decoded, placeholder) {
+	if !ok {
 		return "", false
 	}
-	replaced := strings.ReplaceAll(decoded, placeholder, replacement)
+	replaced := pairs.Replace(decoded)
+	if replaced == decoded {
+		return "", false
+	}
 	encoded := base64.StdEncoding.EncodeToString([]byte(replaced))
 	return "Basic " + encoded, true
 }

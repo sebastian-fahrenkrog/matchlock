@@ -385,7 +385,11 @@ Remote Control weder als `method='WS'` noch sonst in der Audit-DB auftauchten.
 **Grenze (dokumentiert).** Ersetzt wird nur im Upgrade-**Request** (Header/Query). Ein
 Platzhalter, der erst **nach** dem Upgrade in einem Frame auftaucht, wird **nicht** ersetzt —
 die Frames sind ab da für den Proxy undurchsichtig (Masking, Fragmentierung, binär). Für RC
-genügt das: der Token reist im Upgrade-Header. Wie bei den langen Streams (SSE) setzt der
+genügt das: der Token reist im Upgrade-Header. Die Gegenrichtung (Server→Gast) bleibt
+ebenfalls unangetastet, außer bei Hosts mit Body-Geheimnis (`replace_in_body`): dort liest
+der Proxy die Frames, maskiert einen zurückgespiegelten Wert in der Nutzlast und schreibt
+die Frame-Länge neu (`pkg/policy/secretws.go`, Einzelheiten in
+`docs/network-interception.md`). Wie bei den langen Streams (SSE) setzt der
 Tunnel bewusst **kein** Leerlauf-Zeitlimit; eine RC-Verbindung ist langlebig, beendet wird
 sie durch Schließen einer Seite, nicht durch eine Uhr.
 

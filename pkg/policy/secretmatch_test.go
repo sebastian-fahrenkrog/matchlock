@@ -398,7 +398,7 @@ func TestSecretMatcher_Base64BoundaryMasked(t *testing.T) {
 				assert.Equal(t, want, string(m.maskAll([]byte(blob))), "buffered, "+msg)
 				assert.Equal(t, "<<"+want+">>", string(m.maskAll([]byte("<<"+blob+">>"))), "buffered embedded, "+msg)
 				for _, size := range []int{1, 16, 4096} {
-					r := chainMaskingReaders(&chunkReader{data: []byte(blob), size: size}, []*secretMatcher{m}, nil)
+					r := newMaskingReader(&chunkReader{data: []byte(blob), size: size}, m, nil)
 					got, err := io.ReadAll(r)
 					require.NoError(t, err)
 					assert.Equalf(t, want, string(got), "stream read=%d, %s", size, msg)
@@ -469,7 +469,7 @@ func TestSecretMatcher_StreamingOneBytePerRead(t *testing.T) {
 			m := e.valueMatcher(tc.value, ph)
 			require.NotNil(t, m)
 			full := "leading----" + tc.enc(tc.value) + "----trailing"
-			r := chainMaskingReaders(&oneByteReader{data: []byte(full)}, []*secretMatcher{m}, nil)
+			r := newMaskingReader(&oneByteReader{data: []byte(full)}, m, nil)
 			got, err := io.ReadAll(r)
 			require.NoError(t, err)
 			assert.Equal(t, "leading----"+ph+"----trailing", string(got))

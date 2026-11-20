@@ -314,16 +314,17 @@ func TestEngine_OnResponse_UndecodableEncodingRefused(t *testing.T) {
 	require.ErrorIs(t, err, api.ErrResponseMask)
 }
 
-func TestEngine_ResponseStreamMasker_WebSocketDirection(t *testing.T) {
+// ResponseStreamMasker masks a plain byte stream. (The WebSocket tunnel uses
+// WebSocketFrameMasker, which also keeps the frame lengths right; see
+// secretws_test.go.)
+func TestEngine_ResponseStreamMasker(t *testing.T) {
 	value := "frame-secret"
 	e, ph := bodySecretEngine(t, value, "POST /auth")
 
 	mask := e.ResponseStreamMasker("app.guestoo.de")
 	require.NotNil(t, mask, "a body-secret host gets a masker")
-	framed := "\x81\x0chello " + value
-	got, _ := io.ReadAll(mask(&oneByteReader{data: []byte(framed)}))
-	assert.NotContains(t, string(got), value)
-	assert.Contains(t, string(got), ph)
+	got, _ := io.ReadAll(mask(&oneByteReader{data: []byte("hello " + value + "!")}))
+	assert.Equal(t, "hello "+ph+"!", string(got))
 
 	assert.Nil(t, e.ResponseStreamMasker("other.com"), "no masker for a non-body-secret host")
 }

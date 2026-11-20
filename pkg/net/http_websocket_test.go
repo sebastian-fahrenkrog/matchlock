@@ -329,3 +329,79 @@ func TestWebSocket_AuditEntry(t *testing.T) {
 	assert.GreaterOrEqual(t, closed.RequestBytes, int64(4))
 	assert.False(t, closed.Blocked)
 }
+
+// TestWebSocket_ReflectedSecretMaskedWithValidFrames: a body-secret host that
+// echoes the real value in a server frame. The guest must get the placeholder
+// in a frame whose length header matches its payload (masking the raw stream
+// left the old length in place and broke the framing), also when the server
+// splits the value across two fragments; a ping passes untouched.
+func TestWebSocket_ReflectedSecretMaskedWithValidFrames(t *testing.T) {
+	const value = "real-secret-value"
+	frame := func(fin bool, opcode byte, payload string) []byte {
+		b0 := opcode
+		if fin {
+			b0 |= 0x80
+		}
+		return append([]byte{b0, byte(len(payload))}, payload...)
+	}
+	port := wsUpstream(t, nil, func(conn net.Conn, br *bufio.Reader) {
+		io.WriteString(conn, wsUpgradeAccept)
+		conn.Write(frame(true, 1, `{"token":"`+value+`"}`))
+		conn.Write(frame(true, 9, "ping"))
+		conn.Write(frame(false, 1, "again: "+value[:6]))
+		conn.Write(frame(true, 0, value[6:]+"."))
+		io.Copy(io.Discard, br)
+	})
+
+	engine := policy.NewEngine(&api.NetworkConfig{
+		AllowedHosts: []string{"127.0.0.1"},
+		Secrets: map[string]api.Secret{
+			"TOKEN": {Value: value, Placeholder: "PLACEHOLDER_TOKEN", Hosts: []string{"127.0.0.1"}, ReplaceInBody: []string{"POST /login"}},
+		},
+	})
+	interceptor := NewHTTPInterceptor(engine, nil, nil)
+	guest := dialWSUpgrade(t, interceptor, port, "Authorization: Bearer PLACEHOLDER_TOKEN\r\n")
+
+	br := bufio.NewReader(guest)
+	resp, err := http.ReadResponse(br, nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+
+	// Read frames the way a client does: header, then exactly that many bytes.
+	readFrame := func() (fin bool, opcode byte, payload string) {
+		var h [2]byte
+		_, err := io.ReadFull(br, h[:])
+		require.NoError(t, err)
+		require.Zero(t, h[1]&0x80)
+		require.Less(t, int(h[1]), 126)
+		p := make([]byte, h[1])
+		_, err = io.ReadFull(br, p)
+		require.NoError(t, err)
+		return h[0]&0x80 != 0, h[0] & 0x0F, string(p)
+	}
+
+	fin, op, payload := readFrame()
+	assert.True(t, fin)
+	assert.Equal(t, byte(1), op)
+	assert.Equal(t, `{"token":"PLACEHOLDER_TOKEN"}`, payload)
+
+	fin, op, payload = readFrame()
+	assert.True(t, fin)
+	assert.Equal(t, byte(9), op)
+	assert.Equal(t, "ping", payload)
+
+	var message string
+	for first := true; ; first = false {
+		fin, op, payload = readFrame()
+		if first {
+			assert.Equal(t, byte(1), op)
+		} else {
+			assert.Equal(t, byte(0), op)
+		}
+		message += payload
+		if fin {
+			break
+		}
+	}
+	assert.Equal(t, "again: PLACEHOLDER_TOKEN.", message)
+}

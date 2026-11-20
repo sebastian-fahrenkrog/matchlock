@@ -5,9 +5,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -471,36 +471,58 @@ func latin1Bytes(value string) ([]byte, bool) {
 // Compiled matcher.
 // ---------------------------------------------------------------------------
 
+// secretPattern is one secret to mask: its real value and what replaces it.
+type secretPattern struct {
+	value       string
+	placeholder string
+}
+
+// secretMatcher masks a set of secrets in one pass. Pattern i of prog is
+// patterns[i]; the order is fixed by the caller (sorted by secret name), so a
+// tie between two secrets is always resolved the same way.
 type secretMatcher struct {
-	prog        *nfaProg
-	placeholder []byte
-	maxLen      int // longest possible match in bytes
-	b64Patterns int // Base64 patterns in the automaton, for diagnostics/tests
-	caches      sync.Pool
+	prog         *nfaProg
+	placeholders [][]byte
+	maxLen       int // longest possible match in bytes
+	b64Patterns  int // Base64 patterns in the automaton, for diagnostics/tests
 }
 
-func (m *secretMatcher) getCache() *matchCache {
-	if c, ok := m.caches.Get().(*matchCache); ok {
-		return c
-	}
-	return newMatchCache(m.prog)
-}
+// maxCachedMatchers bounds Engine.maskMatchers. A matcher is only rebuilt when
+// a file-backed value rotates or hosts see different secret sets, so the bound
+// is not reached in practice; it keeps a long-lived engine from collecting
+// automata for values that no longer exist.
+const maxCachedMatchers = 16
 
-func (m *secretMatcher) putCache(c *matchCache) { m.caches.Put(c) }
-
-// valueMatcher returns the cached compiled matcher for (value, placeholder),
+// matcherFor returns the cached compiled matcher for the given patterns,
 // building it once. Guarded by maskMu so it is safe to fill while e.mu is held
 // as RLock.
-func (e *Engine) valueMatcher(value, placeholder string) *secretMatcher {
-	key := value + "\x00" + placeholder
+func (e *Engine) matcherFor(pats []secretPattern) *secretMatcher {
+	var kb strings.Builder
+	for _, p := range pats {
+		kb.WriteString(strconv.Itoa(len(p.value)))
+		kb.WriteByte(':')
+		kb.WriteString(p.value)
+		kb.WriteString(strconv.Itoa(len(p.placeholder)))
+		kb.WriteByte(':')
+		kb.WriteString(p.placeholder)
+	}
+	key := kb.String()
 	e.maskMu.Lock()
 	defer e.maskMu.Unlock()
 	if m, ok := e.maskMatchers[key]; ok {
 		return m
 	}
-	m := buildSecretMatcher(value, placeholder)
+	m := buildMultiMatcher(pats)
+	if len(e.maskMatchers) >= maxCachedMatchers {
+		clear(e.maskMatchers)
+	}
 	e.maskMatchers[key] = m
 	return m
+}
+
+// valueMatcher is matcherFor for a single secret.
+func (e *Engine) valueMatcher(value, placeholder string) *secretMatcher {
+	return e.matcherFor([]secretPattern{{value: value, placeholder: placeholder}})
 }
 
 // secretForms builds the tree of every form the value is searched in.
@@ -564,205 +586,466 @@ func secretForms(value string) (root *mnode, b64Patterns int) {
 	return malt(alts...), b64Patterns
 }
 
-// buildSecretMatcher compiles the structural matcher for one secret value. The
-// result is cached per value by the Engine, so this runs once per distinct
-// value, not per response.
+// buildSecretMatcher compiles the structural matcher for one secret value.
 func buildSecretMatcher(value, placeholder string) *secretMatcher {
-	if value == "" || placeholder == "" {
+	return buildMultiMatcher([]secretPattern{{value: value, placeholder: placeholder}})
+}
+
+// buildMultiMatcher compiles one automaton over all patterns. A value listed
+// twice keeps its first entry (the later one could never win a tie). The result
+// is cached by the Engine, so this runs once per distinct set of values, not
+// per response.
+func buildMultiMatcher(pats []secretPattern) *secretMatcher {
+	m := &secretMatcher{}
+	var roots []*mnode
+	seen := make(map[string]struct{}, len(pats))
+	for _, p := range pats {
+		if p.value == "" || p.placeholder == "" {
+			continue
+		}
+		if _, dup := seen[p.value]; dup {
+			continue
+		}
+		seen[p.value] = struct{}{}
+		root, b64 := secretForms(p.value)
+		roots = append(roots, root)
+		m.placeholders = append(m.placeholders, []byte(p.placeholder))
+		m.b64Patterns += b64
+		if l := root.maxBytes(); l > m.maxLen {
+			m.maxLen = l
+		}
+	}
+	if len(roots) == 0 {
 		return nil
 	}
-	root, b64Patterns := secretForms(value)
-	return &secretMatcher{
-		prog:        compileNFA(root),
-		placeholder: []byte(placeholder),
-		maxLen:      root.maxBytes(),
-		b64Patterns: b64Patterns,
-	}
+	m.prog = compileNFA(roots...)
+	return m
 }
 
 // ---------------------------------------------------------------------------
 // Scanning. One scanner serves the buffered and the streamed path, so both mask
-// byte-identically: matches are non-overlapping, the leftmost start wins and at
-// that start the longest match.
+// byte-identically.
+//
+// What gets masked: the leftmost match, at that start the longest one over all
+// secrets (a tie goes to the secret sorted first). Matches back to back are
+// masked one after the other. A further match that starts inside an already
+// masked stretch and reaches past its end extends the stretch instead of being
+// dropped, so no part of an overlapping occurrence -- of the same or another
+// secret -- is left standing. A stretch shows each secret's placeholder once,
+// in the order the secrets were found.
+//
+// How: the unanchored DFA runs over every byte exactly once and reports each
+// position a match ends at. Only an end beyond what is already masked needs
+// work: the anchored DFA is then run from the candidate starts, left to right,
+// until one yields a match reaching that far.
 // ---------------------------------------------------------------------------
 
+type scanMode int
+
+const (
+	// scanMore: more input follows; a start whose match may still grow is held.
+	scanMore scanMode = iota
+	// scanBoundary: decide and emit everything now, but keep the context, so a
+	// match that began before the boundary still masks what follows it. Used at
+	// the end of a WebSocket message.
+	scanBoundary
+	// scanEOF: the input is complete.
+	scanEOF
+)
+
 type scanner struct {
-	m *secretMatcher
-	c *matchCache
+	m    *secretMatcher
+	c    *matchCache // borrowed for the duration of one run
+	slot int         // pool slot used last
 
-	buf  []byte // undecided bytes; everything before buf[0] has been emitted
-	fed  int    // buf[:fed] has been consumed by the unanchored DFA
-	fs   int32  // its state after buf[:fed]
-	last int    // lower bound for the start of any thread live at fed
+	buf     []byte // window; everything before buf[hold] is decided
+	own     []byte // the scanner's own storage while buf is borrowed (see feed)
+	hold    int    // start of the oldest candidate that may still become a match
+	work    int    // anchored steps taken so far
+	debt    int    // steps liveStart has spent beyond what the bytes read paid for
+	fed     int    // buf[:fed] has been consumed by the unanchored DFA
+	fs      int32  // its state after buf[:fed]
+	fsEpoch uint64 // table fs belongs to
+	last    int    // lower bound for the start of any thread live at fed
+	settled int    // no start before this can yield a match reaching past cover
+	pend    int    // end of a reported match not resolved yet, 0 = none
+	cover   int    // buf[:cover] is already accounted for in the output
+	region  []int32
 
-	// Anchored state for a held partial match starting at buf[0], so a match
-	// arriving in small reads is not re-run from its first byte on every read.
-	heldValid bool
-	heldState int32
-	heldFed   int
-	heldEpoch int
+	// Anchored run from start hq, still live after buf[:hfed]: kept so a held
+	// candidate arriving in small reads is not re-run from its first byte.
+	hvalid bool
+	hq     int
+	hfed   int
+	hn     int
+	hid    int32
+	hs     int32
+	hEpoch uint64
 
 	out     []byte
 	matches int
 	// Buffered mode: nothing is copied until the first match, so an unchanged
-	// body is returned as is. skipped counts the input bytes emitted so far.
-	lazy    []byte
-	skipped int
+	// body is returned as is.
+	lazy   bool
+	copied bool
 }
 
-func (sc *scanner) emit(seg []byte) {
-	if sc.lazy != nil && sc.matches == 0 {
-		sc.skipped += len(seg)
+func newScanner(m *secretMatcher) scanner {
+	return scanner{m: m, fs: dfaStart, slot: -1}
+}
+
+func (sc *scanner) attach() {
+	sc.c, sc.slot = maskPool.acquire(sc.m.prog, sc.slot)
+	if sc.fs != dfaStart && sc.fsEpoch != sc.c.find.epoch {
+		// The table was reset or given to another matcher since the last run.
+		// Every thread live at fed started at or after hold, so replaying from
+		// there restores the position exactly.
+		sc.fs = sc.c.replayFind(sc.buf[sc.hold:sc.fed])
+	}
+}
+
+func (sc *scanner) detach() {
+	sc.fsEpoch = sc.c.find.epoch
+	maskPool.release(sc.slot)
+	sc.c = nil
+}
+
+// verbatim emits buf[cover:upto] unchanged.
+func (sc *scanner) verbatim(upto int) {
+	if upto <= sc.cover {
 		return
 	}
-	sc.out = append(sc.out, seg...)
+	if !sc.lazy || sc.copied {
+		sc.out = append(sc.out, sc.buf[sc.cover:upto]...)
+	}
+	sc.cover = upto
+	sc.region = sc.region[:0]
 }
 
-func (sc *scanner) emitPlaceholder() {
-	if sc.lazy != nil && sc.matches == 0 {
-		sc.out = make([]byte, 0, len(sc.lazy))
-		sc.out = append(sc.out, sc.lazy[:sc.skipped]...)
+// mask replaces buf[q:q+n], a match of pattern id reaching past cover.
+func (sc *scanner) mask(q, n int, id int32) {
+	if q >= sc.cover {
+		sc.verbatim(q)
+		sc.region = sc.region[:0]
 	}
+	if sc.lazy && !sc.copied {
+		sc.out = append(make([]byte, 0, len(sc.buf)), sc.buf[:sc.cover]...)
+		sc.copied = true
+	}
+	if !slices.Contains(sc.region, id) {
+		sc.out = append(sc.out, sc.m.placeholders[id]...)
+		sc.region = append(sc.region, id)
+	}
+	sc.cover = q + n
 	sc.matches++
-	sc.out = append(sc.out, sc.m.placeholder...)
 }
 
-// rebase drops buf[:k] and restarts the search at the new buf[0].
-func (sc *scanner) rebase(k int) {
-	sc.buf = sc.buf[k:]
-	sc.fed, sc.fs, sc.last = 0, dfaStart, 0
-	sc.heldValid = false
-}
-
-// run processes sc.buf as far as it can be decided. With eof nothing is held
-// back; otherwise the undecided tail stays in sc.buf.
-func (sc *scanner) run(eof bool) {
-	for {
-		var hit bool
-		sc.fed, sc.fs, sc.last, hit = sc.c.runFind(sc.buf, sc.fed, sc.fs, sc.last)
-		if !hit {
-			sc.settle(eof)
-			return
+// anchored returns the longest match starting at buf[q] within the data seen so
+// far (n == 0 if none), its pattern, and whether more input could extend it.
+func (sc *scanner) anchored(q int) (n int, id int32, alive bool) {
+	c := sc.c
+	d := &c.at
+	s, from := dfaStart, q
+	id = -1
+	if sc.hvalid && sc.hq == q && sc.hEpoch == d.epoch {
+		s, from, n, id = sc.hs, sc.hfed, sc.hn, sc.hid
+	}
+	classOf := &c.prog.classOf
+	ncls := c.prog.ncls
+	alive = true
+	sc.work += len(sc.buf) - from
+	for i := from; i < len(sc.buf); i++ {
+		cls := classOf[sc.buf[i]]
+		nx := d.trans[int(s)*ncls+int(cls)]
+		if nx < 0 {
+			nx = c.step(d, s, cls)
 		}
-		if !sc.resolve(eof) {
-			return
+		s = nx
+		if a := d.accept[s]; a >= 0 {
+			n, id = i+1-q, a
+		}
+		if !d.live[s] {
+			alive = false
+			sc.work -= len(sc.buf) - 1 - i
+			break
 		}
 	}
+	if alive {
+		sc.hvalid, sc.hq, sc.hfed, sc.hn, sc.hid, sc.hs, sc.hEpoch = true, q, len(sc.buf), n, id, s, d.epoch
+	}
+	return n, id, alive
 }
 
-// resolve is called when some match ends at sc.fed. It finds the leftmost
-// position a match starts at and masks the longest match there. It returns false
-// when that cannot be decided yet because the candidate may still grow.
-func (sc *scanner) resolve(eof bool) bool {
-	lo := sc.last
-	if l := sc.fed - sc.m.maxLen; l > lo {
+// resolve handles the match end at sc.pend, which lies beyond cover. If a match
+// starts exactly where the masked stretch ends, it is masked as the next one
+// (values back to back each get their placeholder). Otherwise the leftmost
+// start whose longest match reaches past cover is masked, which extends the
+// stretch when it began inside it. It returns false when the start in question
+// may still grow and more input follows.
+func (sc *scanner) resolve(mode scanMode) bool {
+	f := sc.pend
+	lo := sc.settled
+	if sc.last > lo {
+		lo = sc.last
+	}
+	if l := f - sc.m.maxLen; l > lo {
 		lo = l
 	}
-	for p := lo; p < sc.fed; p++ {
-		n, _, alive := sc.c.runAt(dfaStart, sc.buf[p:])
-		if alive && !eof {
-			sc.emit(sc.buf[:p])
-			sc.rebase(p)
+	// Nothing before lo is live or can end a match at f or later.
+	sc.settled = lo
+
+	if sc.cover >= lo && sc.cover < f {
+		n, id, alive := sc.anchored(sc.cover)
+		if alive && mode == scanMore {
 			return false
 		}
 		if n > 0 {
-			sc.emit(sc.buf[:p])
-			sc.emitPlaceholder()
-			sc.rebase(p + n)
+			sc.mask(sc.cover, n, id)
+			sc.pend = 0
 			return true
 		}
 	}
-	// Not reachable: the match ending at fed starts within [lo, fed).
-	sc.fs, sc.last = dfaStart, sc.fed
+
+	hold := -1 // first start that is still live (scanBoundary only)
+	for q := lo; q < f; q++ {
+		n, id, alive := sc.anchored(q)
+		if alive && mode == scanMore {
+			sc.settled = q
+			return false
+		}
+		if alive && hold < 0 {
+			hold = q
+		}
+		if n > 0 && q+n > sc.cover {
+			sc.mask(q, n, id)
+			lo = q + 1
+			break
+		}
+		lo = q + 1
+	}
+	// Unless something before it is still live, every start up to lo is final:
+	// dead, with a match (if any) that ends inside what is already masked.
+	if hold >= 0 && mode != scanEOF {
+		lo = hold
+	}
+	sc.settled = lo
+	sc.pend = 0
 	return true
 }
 
-// settle is called when all of sc.buf has been searched without a match ending
-// in it. It emits everything except the longest suffix that is still the
-// beginning of a possible match -- the live state of the automaton, not a fixed
-// window.
-func (sc *scanner) settle(eof bool) {
-	if eof || sc.fs == dfaStart {
-		sc.emit(sc.buf)
-		sc.rebase(len(sc.buf))
-		return
+// liveStart returns where to hold from: the start of the oldest partial match
+// still live at the end of buf (len(buf) if none).
+//
+// Finding it exactly means proving every older candidate dead, one anchored run
+// each. For ordinary content that is a step or two. For a value that resembles
+// itself (aaaa...b in a run of a's) every candidate lives for the length of the
+// value before it dies, and a new one dies with every byte read. The search is
+// therefore on an account: every byte read pays for holdCredit steps, and
+// while the account is overdrawn no new proof is started -- the hold then
+// begins at the first candidate not yet proven dead. That holds back more than
+// strictly necessary (never less, and never more than the longest possible
+// match), changes nothing in the output, and keeps the cost per byte constant
+// whatever the read size.
+func (sc *scanner) liveStart() int {
+	n := len(sc.buf)
+	if sc.fs == dfaStart || sc.c.find.idle[sc.fs] {
+		return n
 	}
-	hold, state := sc.liveSuffix()
-	sc.emit(sc.buf[:hold])
-	sc.buf = sc.buf[hold:]
-	sc.fed -= hold
-	sc.last = 0
-	sc.heldValid = len(sc.buf) > 0
-	sc.heldState, sc.heldFed, sc.heldEpoch = state, len(sc.buf), sc.c.at.epoch
-}
-
-// liveSuffix returns the start of the oldest partial match still live at the end
-// of sc.buf (len(sc.buf) if none) and the anchored state reached from there.
-func (sc *scanner) liveSuffix() (int, int32) {
-	lo := sc.last
-	if l := len(sc.buf) - sc.m.maxLen; l > lo {
+	lo := sc.settled
+	if sc.last > lo {
+		lo = sc.last
+	}
+	if l := n - sc.m.maxLen; l > lo {
 		lo = l
 	}
-	for p := lo; p < len(sc.buf); p++ {
-		state, from := dfaStart, p
-		if p == 0 && sc.heldValid && sc.heldEpoch == sc.c.at.epoch {
-			state, from = sc.heldState, sc.heldFed
+	d := &sc.c.at
+	for p := lo; p < n; p++ {
+		// Continuing the run kept from the last read costs only the new bytes.
+		kept := sc.hvalid && sc.hq == p && sc.hEpoch == d.epoch
+		if sc.debt > holdDebtLimit && !kept {
+			return p
 		}
-		if _, end, alive := sc.c.runAt(state, sc.buf[from:]); alive {
-			return p, end
+		before := sc.work
+		_, _, alive := sc.anchored(p)
+		if !kept {
+			sc.debt += sc.work - before
+		}
+		if alive {
+			return p
 		}
 	}
-	return len(sc.buf), dfaDead
+	return n
+}
+
+const (
+	holdCredit    = 2   // anchored steps each byte read pays for in liveStart
+	holdDebtLimit = 256 // overdraft at which liveStart stops proving candidates dead
+)
+
+// run processes sc.buf as far as it can be decided and appends the result to
+// sc.out. What cannot be decided yet stays in sc.buf.
+func (sc *scanner) run(mode scanMode) {
+	stalled := false
+	for {
+		if sc.pend > 0 {
+			if !sc.resolve(mode) {
+				stalled = true
+				break
+			}
+			// A match end that leaves no thread behind is as good as the start
+			// state: nothing live began before it.
+			if sc.c.find.idle[sc.fs] {
+				sc.last = sc.fed
+			}
+		}
+		var hit bool
+		sc.fed, sc.fs, sc.last, hit = sc.c.runFind(sc.buf, sc.fed, sc.fs, sc.last)
+		if !hit {
+			break
+		}
+		if sc.fed > sc.cover {
+			sc.pend = sc.fed
+		} else if sc.c.find.idle[sc.fs] {
+			sc.last = sc.fed
+		}
+	}
+
+	n := len(sc.buf)
+	if mode == scanEOF {
+		sc.verbatim(n)
+		if !sc.lazy {
+			sc.buf = sc.buf[:0]
+		}
+		sc.fed, sc.fs, sc.last, sc.settled, sc.pend, sc.cover, sc.hold = 0, dfaStart, 0, 0, 0, 0, 0
+		sc.region = sc.region[:0]
+		sc.hvalid = false
+		return
+	}
+
+	// Keep everything from the oldest start that can still become a match.
+	h := sc.settled
+	if !stalled {
+		h = sc.liveStart()
+		sc.settled = h
+	}
+	if mode == scanBoundary {
+		sc.verbatim(n)
+	} else {
+		sc.verbatim(h)
+	}
+	sc.hold = h
+	// Reclaim the decided prefix when nothing is held, or when it has become
+	// the larger part of the window; moving the held tail on every call would
+	// cost its length per byte read.
+	if h == n || (h >= 4096 && h >= n/2) {
+		sc.shift(h)
+	}
+}
+
+// undecided is the number of bytes read but not yet reflected in the output.
+func (sc *scanner) undecided() int {
+	from := sc.hold
+	if sc.cover > from {
+		from = sc.cover
+	}
+	return len(sc.buf) - from
+}
+
+// shift drops buf[:h].
+func (sc *scanner) shift(h int) {
+	sc.hold = 0
+	k := 0
+	if h < len(sc.buf) {
+		k = copy(sc.buf, sc.buf[h:])
+	}
+	sc.buf = sc.buf[:k]
+	sub := func(v int) int {
+		if v < h {
+			return 0
+		}
+		return v - h
+	}
+	sc.fed, sc.last, sc.settled, sc.cover = sub(sc.fed), sub(sc.last), sub(sc.settled), sub(sc.cover)
+	if sc.pend > 0 {
+		sc.pend -= h
+	}
+	if sc.hvalid {
+		if sc.hq < h {
+			sc.hvalid = false
+		} else {
+			sc.hq -= h
+			sc.hfed -= h
+		}
+	}
+	if k == 0 && sc.pend == 0 {
+		// Nothing is held, so no thread is live: an accepting state that left
+		// none behind stands for the start state from here on.
+		sc.fs, sc.last = dfaStart, 0
+	}
+}
+
+// feed appends data to the window and scans it; the decided output is appended
+// to sc.out. data must not be used by the caller afterwards.
+func (sc *scanner) feed(data []byte, mode scanMode) {
+	if len(data) == 0 && len(sc.buf) == 0 {
+		return
+	}
+	if sc.debt -= holdCredit * len(data); sc.debt < 0 {
+		sc.debt = 0
+	}
+	// With nothing held -- the usual case -- data is scanned where it is and
+	// only a tail that has to be kept is copied.
+	borrowed := len(sc.buf) == 0
+	if borrowed {
+		sc.own, sc.buf = sc.buf, data
+	} else {
+		sc.buf = append(sc.buf, data...)
+	}
+	sc.attach()
+	sc.run(mode)
+	sc.detach()
+	if borrowed {
+		sc.buf = append(sc.own[:0], sc.buf...)
+	}
 }
 
 // maskAll masks every occurrence in a fully-buffered slice. An input without a
 // match is returned as is, not copied.
 func (m *secretMatcher) maskAll(buf []byte) []byte {
-	if len(buf) == 0 {
+	if m == nil || len(buf) == 0 {
 		return buf
 	}
-	c := m.getCache()
-	defer m.putCache(c)
-	sc := scanner{m: m, c: c, buf: buf, fs: dfaStart, lazy: buf}
-	sc.run(true)
-	if sc.matches == 0 {
+	sc := newScanner(m)
+	sc.buf, sc.lazy = buf, true
+	sc.attach()
+	sc.run(scanEOF)
+	sc.detach()
+	if !sc.copied {
 		return buf
 	}
 	return sc.out
 }
 
-// maskingReader streams bytes from src, masking one matcher's reflected value
-// with the placeholder. It holds back only the bytes that can still turn into a
-// match (see scanner.settle), so a value spanning a read boundary is caught and
-// an event that does not end in the beginning of a value passes at once. For
-// several secrets the readers are chained (one per matcher); placeholders never
-// contain another secret, so order is irrelevant. onEOF (optional) runs once the
-// source is drained -- used to mask response trailers, whose values are only
-// populated after the body is read.
+// maskingReader streams bytes from src, masking the matcher's reflected values
+// with their placeholders. It holds back only the bytes that can still turn
+// into a match (see scanner.run), so a value spanning a read boundary is caught
+// and an event that does not end in the beginning of a value passes at once.
+// All secrets of a host are in the one matcher; readers are never chained.
+// onEOF (optional) runs once the source is drained -- used to mask response
+// trailers, whose values are only populated after the body is read.
 type maskingReader struct {
-	src     io.Reader
-	matcher *secretMatcher
-	sc      *scanner
-	held    []byte // backing store of the scanner's undecided tail
-	out     []byte
-	outOff  int
-	rbuf    []byte // reused read buffer, so a Read does not allocate per call
-	eof     bool
-	onEOF   func()
+	src    io.Reader
+	sc     scanner
+	out    []byte
+	outOff int
+	rbuf   []byte // reused read buffer, so a Read does not allocate per call
+	done   bool   // src has ended; err is what it ended with
+	err    error
+	onEOF  func()
 }
 
-// chainMaskingReaders wraps src with one maskingReader per matcher. onEOF is
-// attached to the outermost reader, so it fires once the whole stream is drained.
-func chainMaskingReaders(src io.Reader, matchers []*secretMatcher, onEOF func()) io.Reader {
-	var r io.Reader = src
-	for i, m := range matchers {
-		mr := &maskingReader{src: r, matcher: m}
-		if i == len(matchers)-1 {
-			mr.onEOF = onEOF
-		}
-		r = mr
-	}
-	return r
+func newMaskingReader(src io.Reader, m *secretMatcher, onEOF func()) *maskingReader {
+	return &maskingReader{src: src, sc: newScanner(m), onEOF: onEOF}
 }
 
 func (r *maskingReader) Read(p []byte) (int, error) {
@@ -770,70 +1053,45 @@ func (r *maskingReader) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 	for r.outOff == len(r.out) {
-		if r.eof {
-			if r.sc != nil {
-				r.matcher.putCache(r.sc.c)
-				r.sc = nil
-			}
-			if r.onEOF != nil {
+		if r.done {
+			if r.err == io.EOF && r.onEOF != nil {
 				r.onEOF()
 				r.onEOF = nil
 			}
-			return 0, io.EOF
+			return 0, r.err
 		}
 		if r.rbuf == nil {
 			r.rbuf = make([]byte, 32*1024)
-			r.sc = &scanner{m: r.matcher, c: r.matcher.getCache(), fs: dfaStart}
 		}
 		n, err := r.src.Read(r.rbuf)
-		if err == io.EOF {
-			r.eof = true
-		} else if err != nil {
-			return 0, err
-		}
-		if n == 0 && !r.eof {
+		if n == 0 && err == nil {
 			continue
 		}
-		// The scanner works on held+new bytes and keeps its position in them, so
-		// no byte is searched twice; afterwards only the undecided tail is kept.
-		sc := r.sc
-		work := append(r.held, r.rbuf[:n]...)
-		sc.buf = work
-		sc.out = r.out[:0]
-		sc.run(r.eof)
-		r.out, r.outOff = sc.out, 0
-		k := copy(work, sc.buf)
-		r.held = work[:k]
-		sc.buf = r.held
+		mode := scanMore
+		if err != nil {
+			// The stream ends here, cleanly or not. What was read is still
+			// checked and delivered -- nothing held can grow into a match any
+			// more -- and the error follows once it has been handed out.
+			mode = scanEOF
+			r.done, r.err = true, err
+		}
+		r.sc.out = r.out[:0]
+		r.sc.feed(r.rbuf[:n], mode)
+		r.out, r.outOff = r.sc.out, 0
 	}
 	n := copy(p, r.out[r.outOff:])
 	r.outOff += n
 	return n, nil
 }
 
-// maskBuffer applies every matcher to a fully-read slice.
-func maskBuffer(buf []byte, matchers []*secretMatcher) []byte {
-	for _, m := range matchers {
-		buf = m.maskAll(buf)
-	}
-	return buf
-}
-
-// maskHeader masks every matcher across one header/trailer value.
-func maskHeaderValue(v string, matchers []*secretMatcher) string {
-	b := []byte(v)
-	for _, m := range matchers {
-		b = m.maskAll(b)
-	}
-	return string(b)
-}
-
 // maskHTTPHeader masks every value of an http.Header (used for headers and, once
 // populated, trailers).
-func maskHTTPHeader(h http.Header, matchers []*secretMatcher) {
+func maskHTTPHeader(h http.Header, m *secretMatcher) {
 	for key, values := range h {
 		for i, v := range values {
-			h[key][i] = maskHeaderValue(v, matchers)
+			if masked := string(m.maskAll([]byte(v))); masked != v {
+				h[key][i] = masked
+			}
 		}
 	}
 }

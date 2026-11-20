@@ -1,8 +1,10 @@
 package policy
 
 import (
-	"encoding/binary"
+	"math/bits"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 )
 
@@ -15,7 +17,15 @@ import (
 // per input byte whatever the content; the price is memory for the state table,
 // which is why it is built lazily (only states the input actually reaches) and
 // capped (the table is dropped and rebuilt when it outgrows its budget, so a
-// hostile body degrades to NFA speed instead of exhausting memory).
+// hostile body degrades to NFA speed instead of exhausting memory). The budget
+// counts everything a table owns -- transitions, state sets, index -- and the
+// tables themselves live in a small process-wide pool (cachePool), so neither
+// one hostile response nor many of them at once can grow the heap past
+// maskCacheSlots * maskCacheBudget.
+//
+// One automaton holds every secret of a host: each secret is one pattern with
+// its own accepting state, so a single pass decides which secret matched and
+// the result cannot depend on the order secrets are visited in.
 //
 // The same automaton also answers the streaming question exactly: the DFA state
 // after the last byte says whether any suffix of the data can still grow into a
@@ -26,13 +36,13 @@ import (
 // ---------------------------------------------------------------------------
 
 const (
-	opMatch uint8 = iota // accepting state
+	opMatch uint8 = iota // accepting state of pattern out
 	opByte               // consume byte b, continue at out
 	opSplit              // epsilon to edges[out : out+n]
 )
 
-// nfaProg is a Thompson-style NFA over bytes. State 0 is the single accepting
-// state. It is immutable once built and shared by every scan of a matcher.
+// nfaProg is a Thompson-style NFA over bytes with one accepting state per
+// pattern. It is immutable once built and shared by every scan of a matcher.
 type nfaProg struct {
 	op    []uint8
 	b     []byte
@@ -44,6 +54,7 @@ type nfaProg struct {
 	classOf  [256]uint16 // byte -> class; class 0 = byte no state consumes
 	classRep []byte      // class -> its byte (index 0 unused)
 	ncls     int
+	nbyte    int // number of opByte states: the largest set a DFA state can hold
 }
 
 func (p *nfaProg) add(op uint8, b byte, out, n int32) int32 {
@@ -109,13 +120,18 @@ func (p *nfaProg) compile(n *mnode, next int32) int32 {
 	return next
 }
 
-// compileNFA builds the automaton for root and its byte classes: every byte some
-// state consumes gets its own class, all others share class 0. That keeps a DFA
-// row as wide as the pattern's alphabet rather than 256 entries.
-func compileNFA(root *mnode) *nfaProg {
+// compileNFA builds the automaton for the patterns in roots (pattern i accepts
+// with id i) and its byte classes: every byte some state consumes gets its own
+// class, all others share class 0. That keeps a DFA row as wide as the patterns'
+// alphabet rather than 256 entries.
+func compileNFA(roots ...*mnode) *nfaProg {
 	p := &nfaProg{}
-	p.add(opMatch, 0, 0, 0)
-	p.start = p.compile(root, 0)
+	starts := make([]int32, 0, len(roots))
+	for i, root := range roots {
+		acc := p.add(opMatch, 0, int32(i), 0)
+		starts = append(starts, p.compile(root, acc))
+	}
+	p.start = p.addSplit(starts)
 
 	var used [256]bool
 	for i, op := range p.op {
@@ -131,6 +147,11 @@ func compileNFA(root *mnode) *nfaProg {
 		}
 	}
 	p.ncls = len(p.classRep)
+	for _, op := range p.op {
+		if op == opByte {
+			p.nbyte++
+		}
+	}
 	return p
 }
 
@@ -188,32 +209,242 @@ const (
 	dfaStart int32 = 1 // nothing consumed / no partial match live
 )
 
-// dfaTableBudget caps one DFA's transition table in bytes. Past it the table is
-// dropped and rebuilt from the states the input reaches next. A variable only so
-// a test can force resets.
-var dfaTableBudget = 8 << 20
+// dfaEpoch hands out a process-wide unique number for every table reset, so a
+// saved state id can be checked against the exact table it came from, whichever
+// cache that was.
+var dfaEpoch atomic.Uint64
 
 // lazyDFA is the subset construction of an nfaProg, built on demand. In
 // unanchored mode a fresh thread starts at every position, so the state is the
 // set of all partial matches live at once and dfaStart means "none".
+//
+// The threads that start fresh are the same at every position (a few hundred
+// NFA states: the first byte of every spelling of every form), and no start
+// state is entered again later (startIsolated). An unanchored state therefore
+// stores only the threads that have already consumed something; the start set
+// is implied. That makes a state a dozen entries instead of several hundred,
+// which is what lets a useful number of them fit a small budget.
+//
+// All storage is flat and capped: maxStates bounds every per-state slice and
+// maxArena the state sets, both derived from one byte budget (see limit). A
+// state that does not fit drops the whole table.
 type lazyDFA struct {
 	prog       *nfaProg
 	unanchored bool
+	budget     int // bytes this table may own
+	avgSet     int // set entries per state the caps are laid out for
 	maxStates  int
+	maxArena   int
 
-	trans  []int32   // state*ncls + class -> state, -1 = not built yet
-	accept []bool    // a match ends exactly here
-	live   []bool    // some thread can still consume a byte
-	sets   [][]int32 // sorted opByte states of each DFA state
-	index  map[string]int32
-	epoch  int // bumped on every table reset; invalidates saved state ids
+	trans  []int32  // state*ncls + class -> state, -1 = not built yet
+	accept []int32  // pattern whose match ends exactly here (lowest id), -1 = none
+	live   []bool   // some thread can still consume a byte
+	idle   []bool   // no thread but the ones starting right here (unanchored)
+	setOff []int32  // state s owns arena[setOff[s]:setOff[s+1]]
+	arena  []int32  // sorted opByte states of every DFA state, back to back (unanchored: without the start set)
+	hash   []uint32 // hash of each state's (set, accept)
+	index  []int32  // open addressing over hash: state+1, 0 = empty
+	epoch  uint64   // changes on every reset; invalidates saved state ids
+	resets int
 
 	startSet []int32
 }
 
+// dfaStateOverhead is what one state costs besides its transition row and its
+// set: accept (4), live+idle (2), setOff (4), hash (4) and up to four index
+// slots (16; the index is kept at most half full and doubles).
+const dfaStateOverhead = 30
+
+// limit splits the byte budget between the per-state tables and the sets,
+// assuming avgSet entries per state. A floor keeps the automaton workable when
+// the budget is smaller than a handful of states (tests force that; the default
+// budget is three orders of magnitude above it).
+func (d *lazyDFA) limit(avgSet int) {
+	p := d.prog
+	d.avgSet = avgSet
+	perState := 4*p.ncls + dfaStateOverhead
+	d.maxStates = d.budget / (perState + 4*avgSet)
+	if d.maxStates < 8 {
+		d.maxStates = 8
+	}
+	d.maxArena = (d.budget - d.maxStates*perState) / 4
+	if floor := len(d.startSet) + 2*p.nbyte; d.maxArena < floor {
+		d.maxArena = floor
+	}
+}
+
+// rebalance runs when a full table is dropped: how large the sets were decides
+// how the budget is split for the next one. Values that resemble themselves
+// (aaaa...) keep many partial matches alive at once and need most of the room
+// for sets; ordinary ones need nearly all of it for transitions. A slice that
+// is larger than its new cap is released, so the total stays inside the budget.
+// The split only moves when the sets have changed by more than a quarter:
+// otherwise every reset would release and reallocate the tables, and the
+// garbage would cost more heap than the tables themselves.
+func (d *lazyDFA) rebalance() {
+	n := d.states()
+	if n < 64 {
+		return
+	}
+	avg := len(d.arena)/n + 1
+	want := avg + avg/4
+	if want*4 <= d.avgSet*5 && want*4 >= d.avgSet*3 {
+		return
+	}
+	d.limit(want)
+	ncls := d.prog.ncls
+	if cap(d.trans) > d.maxStates*ncls {
+		d.trans = nil
+	}
+	if cap(d.accept) > d.maxStates {
+		d.accept, d.live, d.idle, d.hash, d.setOff, d.index = nil, nil, nil, nil, nil, nil
+	}
+	if cap(d.arena) > d.maxArena {
+		d.arena = nil
+	}
+}
+
+// memBytes is the heap the table currently owns, by capacity.
+func (d *lazyDFA) memBytes() int {
+	return 4*cap(d.trans) + 4*cap(d.accept) + cap(d.live) + cap(d.idle) +
+		4*cap(d.setOff) + 4*cap(d.arena) + 4*cap(d.hash) + 4*cap(d.index)
+}
+
+// extend grows s by n elements. Capacity doubles but never exceeds limit, so a
+// table's footprint stays inside its budget instead of overshooting it by
+// append's growth factor. The caller guarantees len(s)+n <= limit.
+func extend[T any](s []T, n, limit int) []T {
+	need := len(s) + n
+	if need <= cap(s) {
+		return s[:need]
+	}
+	c := 2 * cap(s)
+	if c < 64 {
+		c = 64
+	}
+	if c < need {
+		c = need
+	}
+	if c > limit && limit >= need {
+		c = limit
+	}
+	t := make([]T, need, c)
+	copy(t, s)
+	return t
+}
+
+func (d *lazyDFA) states() int { return len(d.accept) }
+
+func (d *lazyDFA) set(s int32) []int32 { return d.arena[d.setOff[s]:d.setOff[s+1]] }
+
+func (d *lazyDFA) reset() {
+	d.rebalance()
+	d.trans = d.trans[:0]
+	d.accept = d.accept[:0]
+	d.live = d.live[:0]
+	d.idle = d.idle[:0]
+	d.setOff = append(d.setOff[:0], 0)
+	d.arena = d.arena[:0]
+	d.hash = d.hash[:0]
+	clear(d.index)
+	d.epoch = dfaEpoch.Add(1)
+	d.resets++
+	if d.unanchored {
+		// Never reached, and its (empty) set is the start state's: keep it out
+		// of the index.
+		d.insert(nil, -1, hashSet(nil, -1), false) // dfaDead
+		d.insert(nil, -1, hashSet(nil, -1), true)  // dfaStart
+		return
+	}
+	d.insert(nil, -1, hashSet(nil, -1), true)               // dfaDead
+	d.insert(d.startSet, -1, hashSet(d.startSet, -1), true) // dfaStart
+}
+
+func hashSet(set []int32, acc int32) uint32 {
+	h := uint32(2166136261) ^ uint32(acc)
+	h *= 16777619
+	for _, x := range set {
+		h ^= uint32(x)
+		h *= 16777619
+	}
+	return h
+}
+
+// lookup returns the state with exactly this set and accept id, or -1.
+func (d *lazyDFA) lookup(set []int32, acc int32, h uint32) int32 {
+	if len(d.index) == 0 {
+		return -1
+	}
+	mask := uint32(len(d.index) - 1)
+	for i := h & mask; ; i = (i + 1) & mask {
+		e := d.index[i]
+		if e == 0 {
+			return -1
+		}
+		id := e - 1
+		if d.hash[id] == h && d.accept[id] == acc && slices.Equal(d.set(id), set) {
+			return id
+		}
+	}
+}
+
+func (d *lazyDFA) indexPut(id int32, h uint32) {
+	mask := uint32(len(d.index) - 1)
+	i := h & mask
+	for d.index[i] != 0 {
+		i = (i + 1) & mask
+	}
+	d.index[i] = id + 1
+}
+
+// fits reports whether one more state with a set of n entries stays inside the
+// caps.
+func (d *lazyDFA) fits(n int) bool {
+	return d.states() < d.maxStates && len(d.arena)+n <= d.maxArena
+}
+
+func (d *lazyDFA) insert(set []int32, acc int32, h uint32, indexed bool) int32 {
+	id := int32(d.states())
+	ncls := d.prog.ncls
+	d.trans = extend(d.trans, ncls, d.maxStates*ncls)
+	row := d.trans[len(d.trans)-ncls:]
+	for i := range row {
+		row[i] = -1
+	}
+	d.accept = extend(d.accept, 1, d.maxStates)
+	d.accept[id] = acc
+	d.live = extend(d.live, 1, d.maxStates)
+	d.live[id] = len(set) > 0
+	d.idle = extend(d.idle, 1, d.maxStates)
+	d.idle[id] = d.unanchored && len(set) == 0
+	d.hash = extend(d.hash, 1, d.maxStates)
+	d.hash[id] = h
+	d.arena = extend(d.arena, len(set), d.maxArena)
+	copy(d.arena[len(d.arena)-len(set):], set)
+	d.setOff = extend(d.setOff, 1, d.maxStates+1)
+	d.setOff[id+1] = int32(len(d.arena))
+
+	if 2*(int(id)+1) > len(d.index) { // keep the index at most half full
+		n := 2 * len(d.index)
+		if n < 64 {
+			n = 64
+		}
+		d.index = make([]int32, n)
+		for s := int32(0); s < id; s++ {
+			if d.unanchored && s == dfaDead {
+				continue
+			}
+			d.indexPut(s, d.hash[s])
+		}
+	}
+	if indexed {
+		d.indexPut(id, h)
+	}
+	return id
+}
+
 // matchCache is the mutable half of a matcher: both DFAs plus scratch space. It
-// is used by one scan at a time and pooled per matcher, so the hot path takes no
-// lock and a warm table is reused by the next response.
+// is used by one scan at a time and comes from cachePool.
 type matchCache struct {
 	prog *nfaProg
 	find lazyDFA // unanchored: where does a match end, is anything still live
@@ -223,34 +454,107 @@ type matchCache struct {
 	gen   uint32
 	stack []int32
 	tmp   []int32
-	key   []byte
+	bits  []uint64 // one bit per NFA state, all zero between calls (sortTmp)
+
+	// What the start set turns into on each byte class, precomputed: the states
+	// startNext[startOff[cls]:startOff[cls+1]] and the pattern accepted, if any.
+	startNext []int32
+	startOff  []int32
+	startAcc  []int32
 }
 
-func newMatchCache(prog *nfaProg) *matchCache {
-	c := &matchCache{prog: prog, mark: make([]uint32, len(prog.op))}
-	maxStates := dfaTableBudget / (4 * prog.ncls)
-	if maxStates < 8 {
-		maxStates = 8
-	}
-	c.find = lazyDFA{prog: prog, unanchored: true, maxStates: maxStates}
-	c.at = lazyDFA{prog: prog, maxStates: maxStates}
+// newMatchCache builds a cache for prog whose two tables together stay within
+// budget bytes.
+func newMatchCache(prog *nfaProg, budget int) *matchCache {
+	c := &matchCache{prog: prog, mark: make([]uint32, len(prog.op)), bits: make([]uint64, len(prog.op)/64+1)}
+	// The unanchored table carries every partial match at once and needs the
+	// larger share.
+	c.find = lazyDFA{prog: prog, unanchored: true, budget: budget / 8 * 5}
+	c.at = lazyDFA{prog: prog, budget: budget / 8 * 3}
 
 	// Closure of the start state, shared by both DFAs.
 	c.gen++
-	c.tmp = c.tmp[:0]
 	c.closure(prog.start)
 	slices.Sort(c.tmp)
 	start := slices.Clone(c.tmp)
 	c.find.startSet, c.at.startSet = start, start
+	c.startOff = make([]int32, 1, prog.ncls+1)
+	c.startAcc = make([]int32, prog.ncls)
+	for cls := 0; cls < prog.ncls; cls++ {
+		c.gen++
+		c.tmp = c.tmp[:0]
+		c.startAcc[cls] = c.advance(start, uint16(cls))
+		slices.Sort(c.tmp)
+		c.startNext = append(c.startNext, c.tmp...)
+		c.startOff = append(c.startOff, int32(len(c.startNext)))
+	}
+	c.find.limit(16)
+	c.at.limit(4)
 	c.find.reset()
 	c.at.reset()
 	return c
 }
 
-// closure adds the byte-consuming states reachable from s through epsilon edges
-// to c.tmp and reports whether the accepting state is among them.
-func (c *matchCache) closure(s int32) (matched bool) {
+// memBytes is the heap the cache owns besides the shared, immutable program.
+func (c *matchCache) memBytes() int {
+	return c.find.memBytes() + c.at.memBytes() + 4*cap(c.mark) + 4*cap(c.stack) + 4*cap(c.tmp) +
+		4*cap(c.find.startSet) + 4*cap(c.startNext) + 4*cap(c.startOff) + 4*cap(c.startAcc) + 8*cap(c.bits)
+}
+
+// sortTmp sorts c.tmp, whose entries are distinct. A large set is sorted by
+// marking its members in a bitmap and reading them back in order, which is
+// several times cheaper than a comparison sort and matters when content keeps
+// producing new states.
+func (c *matchCache) sortTmp() {
+	if len(c.tmp) < 48 {
+		slices.Sort(c.tmp)
+		return
+	}
+	lo, hi := c.tmp[0], c.tmp[0]
+	for _, x := range c.tmp {
+		c.bits[x>>6] |= 1 << (uint(x) & 63)
+		if x < lo {
+			lo = x
+		}
+		if x > hi {
+			hi = x
+		}
+	}
+	c.tmp = c.tmp[:0]
+	for w := lo >> 6; w <= hi>>6; w++ {
+		for word := c.bits[w]; word != 0; word &= word - 1 {
+			c.tmp = append(c.tmp, w<<6|int32(bits.TrailingZeros64(word)))
+		}
+		c.bits[w] = 0
+	}
+}
+
+// advance adds to c.tmp the states the threads in set reach on class cls and
+// returns the lowest pattern id accepted on the way, or -1.
+func (c *matchCache) advance(set []int32, cls uint16) int32 {
+	acc := int32(-1)
+	if cls == 0 {
+		return acc
+	}
 	p := c.prog
+	b := p.classRep[cls]
+	for _, x := range set {
+		if p.b[x] != b {
+			continue
+		}
+		if a := c.closure(p.out[x]); a >= 0 && (acc < 0 || a < acc) {
+			acc = a
+		}
+	}
+	return acc
+}
+
+// closure adds the byte-consuming states reachable from s through epsilon edges
+// to c.tmp and returns the lowest pattern id whose accepting state is among
+// them, or -1.
+func (c *matchCache) closure(s int32) int32 {
+	p := c.prog
+	acc := int32(-1)
 	c.stack = append(c.stack[:0], s)
 	for len(c.stack) > 0 {
 		x := c.stack[len(c.stack)-1]
@@ -261,53 +565,16 @@ func (c *matchCache) closure(s int32) (matched bool) {
 		c.mark[x] = c.gen
 		switch p.op[x] {
 		case opMatch:
-			matched = true
+			if id := p.out[x]; acc < 0 || id < acc {
+				acc = id
+			}
 		case opByte:
 			c.tmp = append(c.tmp, x)
 		case opSplit:
 			c.stack = append(c.stack, p.edges[p.out[x]:p.out[x]+p.n[x]]...)
 		}
 	}
-	return matched
-}
-
-func (d *lazyDFA) reset() {
-	d.trans = d.trans[:0]
-	d.accept = d.accept[:0]
-	d.live = d.live[:0]
-	d.sets = d.sets[:0]
-	d.index = make(map[string]int32)
-	d.epoch++
-	d.insert(nil, nil, false)        // dfaDead
-	d.insert(nil, d.startSet, false) // dfaStart
-}
-
-func setKey(dst []byte, set []int32, accept bool) []byte {
-	dst = dst[:0]
-	if accept {
-		dst = append(dst, 1)
-	} else {
-		dst = append(dst, 0)
-	}
-	for _, s := range set {
-		dst = binary.LittleEndian.AppendUint32(dst, uint32(s))
-	}
-	return dst
-}
-
-func (d *lazyDFA) insert(key []byte, set []int32, accept bool) int32 {
-	id := int32(len(d.sets))
-	d.sets = append(d.sets, slices.Clone(set))
-	d.accept = append(d.accept, accept)
-	d.live = append(d.live, len(set) > 0)
-	for i := 0; i < d.prog.ncls; i++ {
-		d.trans = append(d.trans, -1)
-	}
-	if key == nil {
-		key = setKey(nil, set, accept)
-	}
-	d.index[string(key)] = id
-	return id
+	return acc
 }
 
 // step builds (or finds) the state reached from s on class cls and records the
@@ -315,38 +582,39 @@ func (d *lazyDFA) insert(key []byte, set []int32, accept bool) int32 {
 func (c *matchCache) step(d *lazyDFA, s int32, cls uint16) int32 {
 	p := c.prog
 	c.gen++
-	c.tmp = c.tmp[:0]
-	matched := false
-	if cls != 0 {
-		b := p.classRep[cls]
-		for _, x := range d.sets[s] {
-			if p.b[x] == b && c.closure(p.out[x]) {
-				matched = true
-			}
-		}
+	if c.gen == 0 { // wrapped: stale marks could alias the new generation
+		clear(c.mark)
+		c.gen = 1
 	}
+	c.tmp = c.tmp[:0]
+	acc := c.advance(d.set(s), cls)
 	if d.unanchored {
-		for _, x := range d.startSet {
+		// The threads that started at this byte; the ones starting at the next
+		// are implied by the state.
+		if a := c.startAcc[cls]; a >= 0 && (acc < 0 || a < acc) {
+			acc = a
+		}
+		for _, x := range c.startNext[c.startOff[cls]:c.startOff[cls+1]] {
 			if c.mark[x] != c.gen {
 				c.mark[x] = c.gen
 				c.tmp = append(c.tmp, x)
 			}
 		}
 	}
-	slices.Sort(c.tmp)
-	c.key = setKey(c.key, c.tmp, matched)
-	if id, ok := d.index[string(c.key)]; ok {
+	c.sortTmp()
+	h := hashSet(c.tmp, acc)
+	if id := d.lookup(c.tmp, acc, h); id >= 0 {
 		d.trans[int(s)*p.ncls+int(cls)] = id
 		return id
 	}
-	if len(d.sets) >= d.maxStates {
+	if !d.fits(len(c.tmp)) {
 		d.reset() // s is gone with the table; only the target survives
-		if id, ok := d.index[string(c.key)]; ok {
+		if id := d.lookup(c.tmp, acc, h); id >= 0 {
 			return id
 		}
-		return d.insert(c.key, c.tmp, matched)
+		return d.insert(c.tmp, acc, h, true)
 	}
-	id := d.insert(c.key, c.tmp, matched)
+	id := d.insert(c.tmp, acc, h, true)
 	d.trans[int(s)*p.ncls+int(cls)] = id
 	return id
 }
@@ -371,34 +639,137 @@ func (c *matchCache) runFind(buf []byte, i int, s int32, last int) (int, int32, 
 			last = i
 			continue
 		}
-		if d.accept[s] {
+		if d.accept[s] >= 0 {
 			return i, s, last, true
 		}
 	}
 	return i, s, last, false
 }
 
-// runAt continues the anchored DFA from state s over b. It returns the length of
-// the longest match that ends within b (-1 if none ended there), the state after
-// the last byte it consumed and whether that state can still extend.
-func (c *matchCache) runAt(s int32, b []byte) (matchLen int, end int32, alive bool) {
-	d := &c.at
-	classOf := &c.prog.classOf
-	ncls := c.prog.ncls
-	matchLen = -1
-	for i := 0; i < len(b); i++ {
-		cls := classOf[b[i]]
-		nx := d.trans[int(s)*ncls+int(cls)]
+// replayFind returns the unanchored state after buf, read from the start state.
+// A scanner uses it to get its position back when the table it was using has
+// been reset or handed to someone else in the meantime.
+func (c *matchCache) replayFind(buf []byte) int32 {
+	d := &c.find
+	s := dfaStart
+	for _, b := range buf {
+		cls := c.prog.classOf[b]
+		nx := d.trans[int(s)*c.prog.ncls+int(cls)]
 		if nx < 0 {
 			nx = c.step(d, s, cls)
 		}
 		s = nx
-		if d.accept[s] {
-			matchLen = i + 1
-		}
-		if !d.live[s] {
-			return matchLen, s, false
+	}
+	return s
+}
+
+// ---------------------------------------------------------------------------
+// Cache pool: the hard bound on matcher memory for the whole process.
+// ---------------------------------------------------------------------------
+
+const (
+	// maskCacheSlots is how many scans may run at the same time, process-wide.
+	maskCacheSlots = 4
+	// maskCacheBudget caps what one cache's two tables may own, in bytes. It is
+	// a ceiling, not a reservation: tables grow with the states the content
+	// actually reaches, and ordinary responses stay in the tens of kilobytes.
+	// 24 MiB holds about 34,000 + 20,000 states, enough that even content built
+	// to reach as many states as possible is scanned without dropping tables
+	// all the time (measured: a 64-character all-punctuation password needs
+	// about 28,000 + 22,000).
+	maskCacheBudget = 24 << 20
+)
+
+// cachePool owns a fixed number of match caches. A scan borrows one for the
+// time it spends on the CPU -- one Read's worth of bytes, one buffered body, one
+// header value -- and never while it waits for the network, so a slow or
+// never-ending response cannot keep others from being masked. When every cache
+// is busy a scan waits; it never proceeds unmasked. Total table memory is at
+// most slots * budget however many responses, hosts or sandboxes are active.
+type cachePool struct {
+	slots  []cacheSlot
+	budget int
+
+	mu      sync.Mutex
+	cond    *sync.Cond
+	waiters atomic.Int32
+}
+
+type cacheSlot struct {
+	busy  atomic.Bool
+	owner atomic.Pointer[nfaProg] // program the cache is warm for; advisory
+	c     *matchCache             // touched only while busy is held
+}
+
+func newCachePool(slots, budget int) *cachePool {
+	p := &cachePool{slots: make([]cacheSlot, slots), budget: budget}
+	p.cond = sync.NewCond(&p.mu)
+	return p
+}
+
+// maskPool is the process-wide pool. A variable so tests can run against a
+// pool of their own size.
+var maskPool = newCachePool(maskCacheSlots, maskCacheBudget)
+
+func (p *cachePool) tryPick(prog *nfaProg, hint int) int {
+	if hint >= 0 && hint < len(p.slots) && p.slots[hint].busy.CompareAndSwap(false, true) {
+		return hint
+	}
+	// Prefer a cache already warm for this program, then an unused one, and only
+	// then take over another program's.
+	for pass := 0; pass < 3; pass++ {
+		for i := range p.slots {
+			sl := &p.slots[i]
+			owner := sl.owner.Load()
+			if (pass == 0 && owner != prog) || (pass == 1 && owner != nil) {
+				continue
+			}
+			if sl.busy.CompareAndSwap(false, true) {
+				return i
+			}
 		}
 	}
-	return matchLen, s, d.live[s]
+	return -1
+}
+
+// acquire borrows a cache bound to prog, waiting for one if all are in use.
+// hint is the slot the caller used last (or -1).
+func (p *cachePool) acquire(prog *nfaProg, hint int) (*matchCache, int) {
+	i := p.tryPick(prog, hint)
+	if i < 0 {
+		p.mu.Lock()
+		p.waiters.Add(1)
+		for i = p.tryPick(prog, hint); i < 0; i = p.tryPick(prog, hint) {
+			p.cond.Wait()
+		}
+		p.waiters.Add(-1)
+		p.mu.Unlock()
+	}
+	sl := &p.slots[i]
+	if sl.c == nil || sl.c.prog != prog {
+		sl.c = nil // drop the old tables before building new ones
+		sl.c = newMatchCache(prog, p.budget)
+		sl.owner.Store(prog)
+	}
+	return sl.c, i
+}
+
+func (p *cachePool) release(i int) {
+	p.slots[i].busy.Store(false)
+	if p.waiters.Load() > 0 {
+		p.mu.Lock()
+		p.cond.Signal()
+		p.mu.Unlock()
+	}
+}
+
+// memBytes sums what the pool's caches own. Only meaningful while no scan runs.
+func (p *cachePool) memBytes() int {
+	total := 0
+	for i := range p.slots {
+		if c := p.slots[i].c; c != nil {
+			total += c.memBytes()
+		}
+	}
+	return total
 }

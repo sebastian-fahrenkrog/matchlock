@@ -513,11 +513,12 @@ func (i *HTTPInterceptor) tunnelWebSocket(guestConn net.Conn, guestReader *bufio
 	i.emitWebSocketEvent(req, host, secure, 0, 0, time.Since(start))
 
 	// A body-secret host could reflect the real secret in a server->guest
-	// frame. OnResponse never runs on a tunnel, so mask that direction here;
-	// WebSocket compression was stripped on the upgrade, so frames are
-	// cleartext. The guest->upstream direction carries only placeholders.
+	// frame. OnResponse never runs on a tunnel, so mask that direction here,
+	// frame by frame (a masked payload changes length, so the frame headers are
+	// rewritten); WebSocket compression was stripped on the upgrade, so frames
+	// are cleartext. The guest->upstream direction carries only placeholders.
 	var upstreamSrc io.Reader = upstreamReader
-	if mask := i.policy.ResponseStreamMasker(host); mask != nil {
+	if mask := i.policy.WebSocketFrameMasker(host); mask != nil {
 		upstreamSrc = mask(upstreamReader)
 	}
 

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf16"
@@ -98,6 +99,9 @@ type pendingBody struct {
 	compressed  bool
 	modified    bool
 	contentType string
+	// pairs collects placeholder, encoded value, ... for finalize, which
+	// applies them in one pass.
+	pairs []string
 }
 
 // bufferRequestBody reads the request body into memory when any secret opts into
@@ -163,8 +167,9 @@ func (p *pendingBody) describeType() string {
 	return p.contentType
 }
 
-// substitute replaces the placeholder with the correctly encoded real value in
-// the buffered body. A compressed body is refused (ErrBodyReplace) because the
+// substitute schedules the placeholder to be replaced with the correctly encoded
+// real value in the buffered body; finalize applies all scheduled replacements
+// in one pass. A compressed body is refused (ErrBodyReplace) because the
 // substitution would have to happen inside the compressed stream.
 func (p *pendingBody) substitute(placeholder, value string) error {
 	if p == nil || !p.present || placeholder == "" {
@@ -186,8 +191,7 @@ func (p *pendingBody) substitute(placeholder, value string) error {
 	default:
 		return nil
 	}
-	p.raw = bytes.ReplaceAll(p.raw, []byte(placeholder), []byte(encoded))
-	p.modified = true
+	p.pairs = append(p.pairs, placeholder, encoded)
 	return nil
 }
 
@@ -197,6 +201,10 @@ func (p *pendingBody) substitute(placeholder, value string) error {
 func (p *pendingBody) finalize(req *http.Request) {
 	if p == nil || !p.present || req == nil {
 		return
+	}
+	if len(p.pairs) > 0 {
+		p.raw = []byte(strings.NewReplacer(p.pairs...).Replace(string(p.raw)))
+		p.modified = true
 	}
 	req.Body = io.NopCloser(bytes.NewReader(p.raw))
 	if !p.modified {
@@ -315,14 +323,28 @@ func (m *multiCloseReader) Close() error {
 	return err
 }
 
-// responseMatchers returns the structural matchers for every body-secret whose
-// hosts admit this response's host. The caller holds e.mu.
-func (e *Engine) responseMatchers(host string) []*secretMatcher {
-	var matchers []*secretMatcher
+// maxBufferedMaskBody is the largest Content-Length response that is read into
+// memory to be masked, which lets it keep a definite length. A longer one is
+// masked as a stream instead, so what one response can hold in memory does not
+// grow with its size.
+const maxBufferedMaskBody = 1 << 20
+
+// responseMatcher returns the matcher over every body-secret whose hosts admit
+// this response's host, or nil when there is none. All of a host's secrets go
+// into ONE automaton, in name order: masking them one after the other would
+// let a secret that is a prefix of another be replaced first and leave the
+// rest of the longer one standing. The caller holds e.mu.
+func (e *Engine) responseMatcher(host string) *secretMatcher {
+	names := make([]string, 0, len(e.bodyTargets))
 	for name := range e.bodyTargets {
-		if !e.isSecretAllowedForHost(name, host) {
-			continue
+		if e.isSecretAllowedForHost(name, host) {
+			names = append(names, name)
 		}
+	}
+	sort.Strings(names)
+
+	var pats []secretPattern
+	for _, name := range names {
 		secret, ok := e.config.Secrets[name]
 		if !ok || secret.Placeholder == "" {
 			continue
@@ -333,30 +355,47 @@ func (e *Engine) responseMatchers(host string) []*secretMatcher {
 		if len(value) < api.MinBodySecretValueLen {
 			continue
 		}
-		if m := e.valueMatcher(value, secret.Placeholder); m != nil {
-			matchers = append(matchers, m)
-		}
+		pats = append(pats, secretPattern{value: value, placeholder: secret.Placeholder})
 	}
-	return matchers
+	if len(pats) == 0 {
+		return nil
+	}
+	return e.matcherFor(pats)
 }
 
-// ResponseStreamMasker returns a wrapper that masks a reflected secret value
-// from host with its placeholder, or nil when host has no body-secret. The
-// WebSocket tunnel bypasses OnResponse, so it masks the server->guest direction
-// with this. WebSocket compression is stripped on the upgrade request
-// (prepareBodySecretRequest), so server frames are cleartext here. This is a
-// public entry point and takes e.mu itself.
+// ResponseStreamMasker returns a wrapper that masks reflected secret values
+// from host with their placeholders in a plain byte stream, or nil when host
+// has no body-secret. This is a public entry point and takes e.mu itself.
 func (e *Engine) ResponseStreamMasker(host string) func(io.Reader) io.Reader {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
-	host = strings.Split(host, ":")[0]
-	matchers := e.responseMatchers(host)
-	if len(matchers) == 0 {
+	m := e.responseMatcher(strings.Split(host, ":")[0])
+	if m == nil {
 		return nil
 	}
 	return func(r io.Reader) io.Reader {
-		return chainMaskingReaders(r, matchers, nil)
+		return newMaskingReader(r, m, nil)
+	}
+}
+
+// WebSocketFrameMasker returns a wrapper for the server->guest half of a
+// WebSocket tunnel to host, or nil when host has no body-secret. The tunnel
+// bypasses OnResponse, so this is where a reflected secret is masked there. It
+// parses the frames and rewrites their lengths (see wsMaskingReader); masking
+// the raw byte stream would change a payload without changing its length
+// header and desynchronise the client. This is a public entry point and takes
+// e.mu itself.
+func (e *Engine) WebSocketFrameMasker(host string) func(io.Reader) io.Reader {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	m := e.responseMatcher(strings.Split(host, ":")[0])
+	if m == nil {
+		return nil
+	}
+	return func(r io.Reader) io.Reader {
+		return newWSMaskingReader(r, m)
 	}
 }
 
@@ -368,15 +407,15 @@ func (e *Engine) maskSecretsInResponse(resp *http.Response, host string) (*http.
 	if resp == nil {
 		return resp, nil
 	}
-	matchers := e.responseMatchers(host)
-	if len(matchers) == 0 {
+	matcher := e.responseMatcher(host)
+	if matcher == nil {
 		return resp, nil
 	}
 
-	maskHTTPHeader(resp.Header, matchers)
+	maskHTTPHeader(resp.Header, matcher)
 
 	if resp.Body == nil {
-		maskHTTPHeader(resp.Trailer, matchers)
+		maskHTTPHeader(resp.Trailer, matcher)
 		return resp, nil
 	}
 
@@ -408,32 +447,41 @@ func (e *Engine) maskSecretsInResponse(resp *http.Response, host string) (*http.
 		}
 	}
 
-	// Stream (rather than buffer) when the length is open-ended or the payload
-	// is event-stream/gzip, so SSE keeps flowing and nothing unbounded is held
-	// in memory; mask on the fly with the boundary-safe reader. Trailers are
-	// masked once the body is drained (their values are only populated then).
-	if enc == "gzip" || chunked || resp.ContentLength < 0 || isSSEContentType(resp.Header.Get("Content-Type")) {
-		onEOF := func() { maskHTTPHeader(resp.Trailer, matchers) }
-		masked := chainMaskingReaders(src, matchers, onEOF)
-		resp.Body = &multiCloseReader{r: masked, closers: closers}
-		resp.ContentLength = -1
-		resp.Header.Del("Content-Length")
-		resp.TransferEncoding = nil
-		resp.Header.Del("Transfer-Encoding")
-		return resp, nil
+	// Stream (rather than buffer) when the length is open-ended, the payload is
+	// event-stream/gzip, or the body is larger than maxBufferedMaskBody, so SSE
+	// keeps flowing and nothing unbounded is held in memory; mask on the fly
+	// with the boundary-safe reader. Trailers are masked once the body is
+	// drained (their values are only populated then).
+	stream := enc == "gzip" || chunked || resp.ContentLength < 0 || resp.ContentLength > maxBufferedMaskBody ||
+		isSSEContentType(resp.Header.Get("Content-Type"))
+	if !stream {
+		// One byte past the cap tells a body that fits from one that does not
+		// (a hand-built response may carry more than it declares).
+		raw, err := io.ReadAll(io.LimitReader(src, maxBufferedMaskBody+1))
+		if err != nil {
+			_ = resp.Body.Close()
+			return nil, errx.Wrap(api.ErrResponseMask, err)
+		}
+		if len(raw) <= maxBufferedMaskBody {
+			_ = resp.Body.Close()
+			raw = matcher.maskAll(raw)
+			// The body is fully read, so trailer values (if any) are now populated.
+			maskHTTPHeader(resp.Trailer, matcher)
+			resp.Body = io.NopCloser(bytes.NewReader(raw))
+			resp.ContentLength = int64(len(raw))
+			resp.Header.Set("Content-Length", strconv.Itoa(len(raw)))
+			resp.TransferEncoding = nil
+			resp.Header.Del("Transfer-Encoding")
+			return resp, nil
+		}
+		src = io.MultiReader(bytes.NewReader(raw), src)
 	}
 
-	raw, err := io.ReadAll(src)
-	_ = resp.Body.Close()
-	if err != nil {
-		return nil, errx.Wrap(api.ErrResponseMask, err)
-	}
-	raw = maskBuffer(raw, matchers)
-	// The body is fully read, so trailer values (if any) are now populated.
-	maskHTTPHeader(resp.Trailer, matchers)
-	resp.Body = io.NopCloser(bytes.NewReader(raw))
-	resp.ContentLength = int64(len(raw))
-	resp.Header.Set("Content-Length", strconv.Itoa(len(raw)))
+	onEOF := func() { maskHTTPHeader(resp.Trailer, matcher) }
+	masked := newMaskingReader(src, matcher, onEOF)
+	resp.Body = &multiCloseReader{r: masked, closers: closers}
+	resp.ContentLength = -1
+	resp.Header.Del("Content-Length")
 	resp.TransferEncoding = nil
 	resp.Header.Del("Transfer-Encoding")
 	return resp, nil

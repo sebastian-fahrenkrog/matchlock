@@ -136,7 +136,7 @@ func BenchmarkMaskStreaming(b *testing.B) {
 			b.Run(fmt.Sprintf("v22/%s/read-%d", ds.name, readSize), func(b *testing.B) {
 				b.SetBytes(int64(len(ds.data)))
 				for i := 0; i < b.N; i++ {
-					r := chainMaskingReaders(&chunkReader{data: ds.data, size: readSize}, []*secretMatcher{m}, nil)
+					r := newMaskingReader(&chunkReader{data: ds.data, size: readSize}, m, nil)
 					_, _ = io.Copy(io.Discard, r)
 				}
 			})
@@ -177,7 +177,15 @@ func TestMaskWorstCaseBudget(t *testing.T) {
 	if testing.Short() {
 		t.Skip("timing test")
 	}
-	const budget = 2 * time.Second // per 1 MiB; the target is 2 s per 10 MiB
+	budget := 2 * time.Second // per 1 MiB; the target is 2 s per 10 MiB
+	if raceEnabled {
+		// The race detector multiplies the cost of every Read call (each one
+		// borrows a cache from the pool through instrumented atomics): 1 MiB in
+		// 1-byte reads takes 1.3-2.5 s there, with outliers on a busy machine.
+		// The check then only guards against falling back by an order of
+		// magnitude.
+		budget = 16 * time.Second
+	}
 	for _, sec := range benchSecrets() {
 		m := benchMatcher(t, sec.value)
 		for _, ds := range benchDatasets(1 << 20) {
@@ -187,7 +195,7 @@ func TestMaskWorstCaseBudget(t *testing.T) {
 				t.Errorf("%s/%s buffered: 1 MiB took %v", sec.name, ds.name, d)
 			}
 			start = time.Now()
-			r := chainMaskingReaders(&chunkReader{data: ds.data, size: 1}, []*secretMatcher{m}, nil)
+			r := newMaskingReader(&chunkReader{data: ds.data, size: 1}, m, nil)
 			_, _ = io.Copy(io.Discard, r)
 			if d := time.Since(start); d > budget {
 				t.Errorf("%s/%s streamed at 1-byte reads: 1 MiB took %v", sec.name, ds.name, d)

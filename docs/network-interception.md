@@ -275,6 +275,25 @@ boundary characters that share bits with the neighbouring bytes are part of the
 match and masked too, so no partial value bits leak. Buffered and streamed
 responses are masked by the same scanner and come out byte-identical.
 
+**Several secrets on one host** are masked together, in one pass by one
+automaton that holds all of their values — never one after the other. Masking
+them in turn made the result depend on the (random) order: with `geheim-wert`
+and `geheim-wert-lang99` on the same host, the shorter one was usually replaced
+first and `-lang99` stayed visible. Now the leftmost match wins and, at that
+position, the longest one over all secrets; a tie (the same value under two
+names) goes to the secret whose name sorts first. This holds for body, headers
+and trailers alike. Occurrences that overlap in the text are masked as one
+stretch: with `abcdefgh12` and `gh12ijklmn`, the text `abcdefgh12ijklmn` becomes
+the two placeholders with nothing left over, and a value that overlaps itself
+(`abababab` in `ababababab`) leaves no tail either. Values back to back each get
+their placeholder; within one overlapping stretch a secret's placeholder appears
+once.
+
+The same order question exists on the request side (placeholder → value) and
+in the redaction of the audit log (value → placeholder); both now replace all
+secrets in a single pass, longest first, so the outcome no longer depends on map
+order when one placeholder or value contains another.
+
 A short value would match unrelated bytes and corrupt responses, so a
 body-replacement value must be at least 8 **bytes** — bytes of the value as
 stored (UTF-8), not characters: `wörd-ab` is 7 characters but 8 bytes and is
@@ -287,28 +306,70 @@ every source. A high-entropy value well above 8 bytes is recommended: 8 bytes of
 base64-like entropy keeps the expected false matches in 1 MiB of random text
 below ~10⁻⁶ (a 3-byte value hit ~4 times in 1 MiB in testing).
 
-**Cost:** the automaton is built once per secret value (1–4 ms) and cached. Its
-DFA tables are built lazily, only for the states a response actually reaches, and
-reused by later responses; a table that outgrows 8 MiB is dropped and rebuilt, so
-a hostile body cannot exhaust memory. The cost per byte does not depend on the
-content. Measured with the in-repo benchmarks on an Apple M4 Pro (macOS 26.5,
-Go 1.25.5), time per **10 MiB**
+**Cost:** the automaton is built once per set of secret values (1–4 ms per
+value) and cached. Its DFA tables are built lazily, only for the states a
+response actually reaches, and reused by later responses. The cost per byte does
+not depend on the content. Measured with the in-repo benchmarks on an Apple M4
+Pro (macOS 26.5, Go 1.25.5), time per **10 MiB**
 (`go test -run '^$' -bench BenchmarkMask -benchtime 3x ./pkg/policy/`):
 
 | body | buffered | streamed, 4 KiB reads | streamed, 1-byte reads |
 |---|---|---|---|
-| realistic HTML / JSON | 0.02 s | 0.02 s | 0.18 s |
-| random printable ASCII / random Base64 | 0.03 s | 0.05 s | 0.21 s |
-| only `&`, `%`, `\` (repeated or random) | 0.02 s | 0.04 s | 0.26 s |
-| the value itself repeated (every hit masked) | 0.04 s | 0.04 s | 0.18 s |
-| the value minus its last character, repeated (raw or URL-encoded) | 0.02 s | 0.03 s | 0.16 s |
+| realistic HTML / JSON | 0.02 s | 0.02 s | 0.23 s |
+| random printable ASCII / random Base64 | 0.04 s | 0.04 s | 0.25 s |
+| only `&`, `%`, `\` (repeated or random) | 0.02 s | 0.03 s | 0.30 s |
+| the value itself repeated (every hit masked) | 0.04 s | 0.04 s | 0.20 s |
+| the value minus its last character, repeated (raw or URL-encoded) | 0.02 s | 0.02 s | 0.19 s |
 
-That is 250–500 MB/s buffered and with 4 KiB reads, 40–70 MB/s at 1-byte reads
-(the per-`Read` overhead dominates there). Values of 64 printable or 64 special
+That is 250–500 MB/s buffered and with 4 KiB reads, 35–50 MB/s at 1-byte reads
+(the per-`Read` overhead dominates there; borrowing a cache from the pool for
+every `Read` costs about 5 ns of it). Values of 64 printable or 64 special
 characters measure the same. The first response through a fresh matcher also
-pays for building the tables: 3–11 ms for 1 MiB. Before the DFA, the bodies made
+pays for building the tables: 3–5 ms for 1 MiB. Before the DFA, the bodies made
 of pattern-starter bytes took 9–14 s per 10 MiB (the regexp engine ran at every
 candidate position).
+
+**Memory is bounded, for one response and for all of them together.** The DFA
+tables live in a process-wide pool of 4 caches. A cache may own at most 24 MiB,
+and that counts everything it holds — transitions, state sets and index, not
+just the transition table (an earlier version capped only that one and a cache
+grew to 20–90 MiB on hostile content). A table that would outgrow its share is
+dropped and rebuilt. A scan borrows a cache only while it is working on bytes it
+already has — one `Read`, one buffered body, one header value — and never while
+it waits for the network. So:
+
+- table memory is at most 4 × 24 MiB = 96 MiB however many responses, hosts or
+  sandboxes are active; ordinary responses use a few hundred KiB of it;
+- when all four caches are busy a scan **waits** for one; it never runs without
+  masking and no response is dropped;
+- a slow or never-ending response (SSE, a stalled download) holds no cache while
+  it is idle, so it cannot block the others;
+- besides the tables a streamed response needs its 32 KiB read buffer plus what
+  it holds back, which is at most the longest possible match (a few KiB).
+
+Measured: 50 hostile 4 MiB responses masked at the same time add 45–120 MiB of
+heap (before: 2.1–4.5 GB, one unbounded cache per response); the unit test
+asserts less than 300 MiB.
+
+The price is paid where the memory used to go: content built to reach as many
+automaton states as possible. For most values that still runs at 0.1–0.3 s per
+10 MiB, as fast as before or faster. For values that resemble themselves and
+thus keep many partial matches alive at once it is slower than before the cap:
+0.5–1.1 s per 10 MiB for a value of twelve `&`, `%` or `\` (0.3–0.4 s before),
+and about 6 s per 10 MiB for `aaaa…ab` (63 × `a` and a `b`; 3.5 s before, with
+91 MiB of tables). Only four such scans run at a
+time, so this slows hostile responses down, not the others' memory. Ordinary
+content is not affected, whatever the value.
+
+A value that resembles itself used to be slow in a second way: in a stream made
+of its repeated character every held candidate dies with the next byte and a new
+one has to be found (1.0–1.7 s per 10 MiB for `aaaa…ab` in a run of `a`). The
+search for the oldest live candidate now runs on an account of two steps per
+byte read; when that is overdrawn the reader holds from the first candidate it
+has not yet ruled out. Such streams are down to 0.01–0.4 s per 10 MiB at every
+read size. The output is the same; only in that situation the reader may hold
+back more than the exact live beginning (still at most the longest possible
+match).
 
 The streaming reader holds back only what can still turn into a match: the
 longest suffix of the data that is the beginning of some form of the value (the
@@ -331,20 +392,53 @@ To make masking reliable the proxy, on requests to these hosts, forces
 `Accept-Encoding: identity` and strips `Sec-WebSocket-Extensions` (so WebSocket
 frames stay uncompressed). Handling by response shape:
 
-- **Buffered, identity/gzip:** fully masked (gzip is decoded first, then the
-  `Content-Encoding` is dropped).
+- **`Content-Length` up to 1 MiB, identity:** the body is read into memory in
+  full, masked, and sent with its new `Content-Length`. The guest therefore
+  gets such a response in one piece once the upstream has finished sending it,
+  not as it trickles in.
+- **`Content-Length` above 1 MiB:** masked as a stream, so the size of a
+  response does not decide how much memory masking needs. The masked length is
+  not known in advance: the response reaches the guest **without
+  `Content-Length`**, delimited by the end of the connection.
+- **gzip:** decoded, then masked as a stream. The guest receives the
+  **decompressed** body, **without `Content-Encoding`** and without
+  `Content-Length`, whatever the upstream sent. (The request already asked for
+  `identity`; this is for servers that compress anyway.)
 - **Streamed / SSE / chunked / unknown-length:** masked on the fly by a reader
   that holds back only a live beginning of the value (see above), so a value
   spanning a chunk boundary is still caught and the stream keeps flowing.
+- **A response that breaks off:** what was received is still masked and passed
+  on, including what was held back; then the guest sees the error.
 - **Any other content coding** (e.g. brotli) that survives the forced identity
   is refused (`ErrResponseMask`) rather than passed through unmasked — the safe
   side.
-- **WebSocket:** the server→guest direction is masked with the same streaming
-  reader (frames are uncompressed because the extension was stripped). Limit:
-  masking is byte-level, so a reflected value inside a binary/opaque frame
-  payload that is not contiguous cleartext is not guaranteed to be masked. The
-  guest never holds the real value, so a leak still requires the server to
-  reflect the credential in a frame.
+- **WebSocket:** the server→guest direction is masked **frame by frame**. The
+  proxy parses the frames, masks the payload of text and binary frames and
+  writes each frame with a length header that fits the masked payload. (Masking
+  the tunnel as a plain byte stream changed the payload but not the header —
+  header 27, payload 58 — and the client lost frame synchronisation.)
+  - The fragments of one message are one stream to the scanner: a value split
+    across fragments is masked whole. Bytes that may be the beginning of a value
+    wait for the next fragment.
+  - At the end of a message nothing is held back, because the client is waiting
+    for it and the next message may never come. The scanner keeps its context
+    across messages, though: of a value that begins in one message and ends in
+    the next, the second part is replaced by the placeholder. The first part has
+    already been delivered — this is the one case in which a piece of a value
+    passes; the whole value never does.
+  - Control frames (ping, pong, close) pass in place, also between the
+    fragments of a message. Their payload is masked on its own and cut to the
+    125 bytes a control frame may carry.
+  - A frame of up to 64 KiB leaves as one frame. A larger one leaves as several
+    fragments of the same message, which RFC 6455 §5.4 allows an intermediary to
+    do when no extension is negotiated (the proxy strips
+    `Sec-WebSocket-Extensions` from the upgrade request).
+  - What cannot be read is not passed on: a frame with a reserved bit set
+    (compression or another extension the server uses although none was
+    negotiated), a masked frame from the server, an unknown opcode or a broken
+    fragment sequence ends the tunnel (`ErrResponseMask`).
+  - The guest→server direction is not rewritten; a placeholder inside a frame
+    is not substituted (unchanged).
 - **Trailers:** masked once the body is drained (their values are only populated
   then). Headers (including `1xx` informational responses, which carry no body)
   go through the same header masking.
@@ -369,8 +463,10 @@ always requires the server to reflect the real value in a shape below:
   derive from the value by a reversible per-character encoding.
 - **Binary / opaque formats**: protobuf, an image or PDF the value was rendered
   into, a gzip member nested inside an otherwise identity response.
-- **Split reflections**: a value broken across non-contiguous bytes (two
-  WebSocket frames, or interleaved with markup).
+- **Split reflections**: a value broken across non-contiguous bytes
+  (interleaved with markup, or sent in pieces by the server on purpose). Split
+  across the fragments of one WebSocket message it is masked; split across two
+  messages only its second part is.
 - **An inner JSON layer no serializer would write**: inside a nest (depth 2 to
   4) a letter or digit spelled as `\u0061`, or a backslash as `\u005c`, is not
   matched; at depth 1 both are. Nests more than four deep are not matched.

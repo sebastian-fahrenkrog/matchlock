@@ -71,7 +71,7 @@ var streamReadSizes = []int{1, 16, 4096}
 
 func maskStream(t *testing.T, m *secretMatcher, in []byte, readSize int) string {
 	t.Helper()
-	got, err := io.ReadAll(chainMaskingReaders(&chunkReader{data: in, size: readSize}, []*secretMatcher{m}, nil))
+	got, err := io.ReadAll(newMaskingReader(&chunkReader{data: in, size: readSize}, m, nil))
 	require.NoError(t, err)
 	return string(got)
 }
@@ -527,7 +527,10 @@ func TestSecretMask_StreamEqualsBuffered(t *testing.T) {
 			in := []byte(b.String())
 			want := string(m.maskAll(in))
 			require.Containsf(t, want, ph, "v%d seed %d: nothing masked", vi, seed)
-			require.NotContainsf(t, want, v, "v%d seed %d: raw value left", vi, seed)
+			// Checked with the placeholders taken out: the generated placeholder
+			// ends in a random hex digit, and "...a" followed by the value minus
+			// its leading "a" would otherwise read as the value.
+			require.NotContainsf(t, strings.ReplaceAll(want, ph, "\x00"), v, "v%d seed %d: raw value left", vi, seed)
 			for _, size := range []int{1, 2, 3, 7, 16, 61, 4096} {
 				require.Equalf(t, want, maskStream(t, m, in, size), "v%d seed %d read=%d", vi, seed, size)
 			}
@@ -548,16 +551,29 @@ func TestSecretMask_TableResetKeepsResult(t *testing.T) {
 	in := []byte(b.String())
 	want := string(ref.maskAll(in))
 
-	old := dfaTableBudget
-	dfaTableBudget = 1 // forces the minimum state count, so the table resets constantly
-	defer func() { dfaTableBudget = old }()
-	small := buildSecretMatcher(v, string(ref.placeholder))
-	require.Equal(t, want, string(small.maskAll(in)))
+	// A pool of one cache with a budget far below a single state: every table
+	// is at its minimum size and is dropped again and again. The pool belongs to
+	// this test, so the reset count read at the end is the one these scans
+	// produced.
+	pool := useMaskPool(t, 1, 1)
+	require.Equal(t, want, string(ref.maskAll(in)))
 	for _, size := range []int{1, 16, 4096} {
-		require.Equal(t, want, maskStream(t, small, in, size))
+		require.Equal(t, want, maskStream(t, ref, in, size))
 	}
-	c := small.getCache()
-	assert.Greater(t, c.find.epoch+c.at.epoch, 2, "the test must actually have reset a table")
+	c := pool.slots[0].c
+	require.NotNil(t, c)
+	assert.Greater(t, c.find.resets, 1, "the unanchored table must actually have been reset")
+	assert.Greater(t, c.at.resets, 1, "the anchored table must actually have been reset")
+}
+
+// useMaskPool runs the rest of the test against a cache pool of its own.
+func useMaskPool(t *testing.T, slots, budget int) *cachePool {
+	t.Helper()
+	old := maskPool
+	pool := newCachePool(slots, budget)
+	maskPool = pool
+	t.Cleanup(func() { maskPool = old })
+	return pool
 }
 
 // The scanner treats "unanchored DFA in its start state" as "no match pending";
@@ -582,7 +598,7 @@ func TestSecretMask_ConcurrentScansShareAMatcher(t *testing.T) {
 			for i := 0; i < 20; i++ {
 				got := string(m.maskAll(in))
 				if g%2 == 1 {
-					b, _ := io.ReadAll(chainMaskingReaders(&chunkReader{data: in, size: 7 + g}, []*secretMatcher{m}, nil))
+					b, _ := io.ReadAll(newMaskingReader(&chunkReader{data: in, size: 7 + g}, m, nil))
 					got = string(b)
 				}
 				if got != want {
@@ -732,7 +748,7 @@ func TestMaskingReader_EventsPassWithoutFollowUpData(t *testing.T) {
 		m, _ := fixtureMatcher(t, sec)
 		for _, ev := range events {
 			src := &scriptReader{t: t, chunks: []string{ev, "never read"}}
-			r := chainMaskingReaders(src, []*secretMatcher{m}, nil)
+			r := newMaskingReader(src, m, nil)
 			buf := make([]byte, 64*1024)
 			n, err := r.Read(buf)
 			require.NoError(t, err)
@@ -756,20 +772,20 @@ func TestMaskingReader_HoldsOnlyALiveValuePrefix(t *testing.T) {
 
 	t.Run("completed by the next chunk", func(t *testing.T) {
 		src := &scriptReader{t: t, chunks: []string{"data: pw=Abcd12", "34efgh\n\n"}}
-		r := chainMaskingReaders(src, []*secretMatcher{m}, nil)
+		r := newMaskingReader(src, m, nil)
 		assert.Equal(t, "data: pw=", read(r), "everything before the value start is released")
 		assert.Equal(t, 1, src.reads)
 		assert.Equal(t, ph+"\n\n", read(r))
 	})
 	t.Run("turns out not to be the value", func(t *testing.T) {
 		src := &scriptReader{t: t, chunks: []string{"data: pw=Abcd12", "99\n\n"}}
-		r := chainMaskingReaders(src, []*secretMatcher{m}, nil)
+		r := newMaskingReader(src, m, nil)
 		assert.Equal(t, "data: pw=", read(r))
 		assert.Equal(t, "Abcd1299\n\n", read(r))
 	})
 	t.Run("encoded prefix across three chunks", func(t *testing.T) {
 		src := &scriptReader{t: t, chunks: []string{"x=%41bc", "d123", "4efgh&y=1\n"}}
-		r := chainMaskingReaders(src, []*secretMatcher{m}, nil)
+		r := newMaskingReader(src, m, nil)
 		assert.Equal(t, "x=", read(r))
 		// The second chunk extends the held prefix and releases nothing, so the
 		// reader has to pull the third before it can answer.
@@ -784,14 +800,14 @@ func TestMaskingReader_HoldsOnlyALiveValuePrefix(t *testing.T) {
 		blob := base64.StdEncoding.EncodeToString([]byte(":" + value))
 		lead := blob[1:2]
 		src := &scriptReader{t: t, chunks: []string{"data: abc " + lead, "\n\n"}}
-		r := chainMaskingReaders(src, []*secretMatcher{m}, nil)
+		r := newMaskingReader(src, m, nil)
 		assert.Equal(t, "data: abc ", read(r))
 		assert.Equal(t, 1, src.reads)
 		assert.Equal(t, lead+"\n\n", read(r))
 	})
 	t.Run("stream ends inside the prefix", func(t *testing.T) {
 		src := &scriptReader{t: t, chunks: []string{"tail Abcd1234efg"}}
-		got, err := io.ReadAll(chainMaskingReaders(src, []*secretMatcher{m}, nil))
+		got, err := io.ReadAll(newMaskingReader(src, m, nil))
 		require.NoError(t, err)
 		assert.Equal(t, "tail Abcd1234efg", string(got))
 	})
@@ -799,7 +815,7 @@ func TestMaskingReader_HoldsOnlyALiveValuePrefix(t *testing.T) {
 		// Whatever the split point, the value never reaches the reader in parts.
 		for cut := 1; cut < len(value); cut++ {
 			src := &scriptReader{t: t, chunks: []string{"a " + value[:cut], value[cut:] + " b"}}
-			r := chainMaskingReaders(src, []*secretMatcher{m}, nil)
+			r := newMaskingReader(src, m, nil)
 			first := read(r)
 			assert.Equalf(t, "a ", first, "cut=%d", cut)
 			rest, err := io.ReadAll(r)
@@ -837,4 +853,11 @@ func TestOnResponse_SSEEventNotHeldBack(t *testing.T) {
 			_ = pw.Close()
 		}
 	}
+}
+
+// responseMatcherForTest is responseMatcher with the lock taken.
+func (e *Engine) responseMatcherForTest(host string) *secretMatcher {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.responseMatcher(host)
 }
