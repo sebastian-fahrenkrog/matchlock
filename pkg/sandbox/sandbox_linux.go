@@ -43,7 +43,7 @@ type Sandbox struct {
 	vfsHooks         *vfs.HookEngine
 	vfsServer        *vfs.VFSServer
 	vfsStopFunc      func()
-	events           chan api.Event
+	events           *eventBus
 	stateMgr         *state.Manager
 	tapName          string
 	caPool           *sandboxnet.CAPool
@@ -309,8 +309,9 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 	// Create policy engine
 	policyEngine := policy.NewEngine(config.Network)
 
-	// Create event channel
-	events := make(chan api.Event, 100)
+	// Create event bus; producers get a channel that is never closed.
+	eventBus := newEventBus()
+	events := eventBus.Producer()
 
 	var proxy *sandboxnet.TransparentProxy
 	var dnsForwarder *sandboxnet.DNSForwarder
@@ -462,7 +463,7 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 		vfsHooks:         vfsHooks,
 		vfsServer:        vfsServer,
 		vfsStopFunc:      vfsStopFunc,
-		events:           events,
+		events:           eventBus,
 		stateMgr:         stateMgr,
 		tapName:          linuxMachine.TapName(),
 		caPool:           caPool,
@@ -474,6 +475,7 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 		overlaySnapshots: overlaySnapshots,
 		lifecycle:        lifecycleStore,
 	}
+	eventBus.Start()
 	if err := lifecycleStore.SetPhase(lifecycle.PhaseCreated); err != nil {
 		_ = sb.Close(ctx)
 		return nil, errx.Wrap(ErrLifecycleUpdate, err)
@@ -615,7 +617,7 @@ func (s *Sandbox) ListFiles(ctx context.Context, path string) ([]api.FileInfo, e
 
 // Events returns a channel for receiving sandbox events.
 func (s *Sandbox) Events() <-chan api.Event {
-	return s.events
+	return s.events.Consumer()
 }
 
 // Close shuts down the sandbox and releases all resources.
@@ -698,7 +700,9 @@ func (s *Sandbox) Close(ctx context.Context) error {
 		markCleanup("subnet_release", nil)
 	}
 
-	close(s.events)
+	// Closes only the consumer channel; late sends from handler goroutines
+	// that outlive the network stack are dropped instead of panicking.
+	s.events.Close()
 	markCleanup("events_close", nil)
 
 	flushGuestDisks(s.machine)
