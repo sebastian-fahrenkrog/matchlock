@@ -100,9 +100,11 @@ func (b *eventBus) forward() {
 	}
 }
 
-// drain moves already buffered events to the consumer without blocking.
+// drain moves events buffered at shutdown to the consumer without blocking.
+// It is bounded by the buffer length at entry, so producers that keep
+// emitting during shutdown cannot keep it (and therefore Close) running.
 func (b *eventBus) drain() {
-	for {
+	for n := len(b.in); n > 0; n-- {
 		select {
 		case evt := <-b.in:
 			select {
