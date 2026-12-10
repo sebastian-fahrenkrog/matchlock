@@ -218,7 +218,22 @@ func (e *Engine) IsHostAllowed(hostport string) bool {
 // it always did. An entry with one ("10.0.0.5:2201") matches that port only,
 // so a single service on an address can be opened without the rest of it.
 // port 0 means "unknown" and matches port-less entries only.
+//
+// A wildcard entry never admits a protected IP literal (patch 11); see
+// EndpointRefusal.
 func (e *Engine) IsEndpointAllowed(host string, port int) bool {
+	return e.EndpointRefusal(host, port) == ""
+}
+
+// EndpointRefusal is IsEndpointAllowed with a reason: "" when host:port is
+// allowed, otherwise the refusal reason for the 403 and the audit.
+//
+// A wildcard entry ("*", "*.example.com", "example.*") does not match an IP
+// literal in a protected class -- loopback and the other denied classes, the
+// host's own addresses and private/internal ranges (patch 11). Only an exact
+// literal entry opens such an address, so "*" in a learn-mode run cannot reach
+// every service on the host or every device on the LAN.
+func (e *Engine) EndpointRefusal(host string, port int) string {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
@@ -226,25 +241,43 @@ func (e *Engine) IsEndpointAllowed(host string, port int) bool {
 
 	if e.config.BlockPrivateIPs {
 		if isPrivateIP(host) {
-			return false
+			return ReasonNotAllowed
 		}
 	}
 
 	if len(e.config.AllowedHosts) == 0 {
-		return true
+		return ""
 	}
 
+	ip := net.ParseIP(host)
+	protectedChecked, protected := false, false
+	wildcardSkipped := false
 	for _, entry := range e.config.AllowedHosts {
 		pattern, entryPort := splitPatternPort(entry)
 		if entryPort != 0 && entryPort != port {
 			continue
 		}
-		if matchGlob(pattern, host) {
-			return true
+		if !matchGlob(pattern, host) {
+			continue
 		}
+		if ip == nil || !isWildcardPattern(pattern) {
+			return ""
+		}
+		if !protectedChecked {
+			local := append(localAddresses(), parseHostAddresses(e.config.HostAddresses)...)
+			protected = protectedClass(ip, local) != ""
+			protectedChecked = true
+		}
+		if !protected {
+			return ""
+		}
+		wildcardSkipped = true
 	}
 
-	return false
+	if wildcardSkipped {
+		return ReasonWildcardProtected
+	}
+	return ReasonNotAllowed
 }
 
 func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error) {

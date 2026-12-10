@@ -14,6 +14,22 @@ import (
 // resolves to falls into a denied class.
 var ErrResolvedAddressDenied = errors.New("resolved address denied")
 
+// Refusal reasons for EndpointRefusal; they land in the 403 and the audit.
+const (
+	ReasonNotAllowed        = "host not in allowlist"
+	ReasonWildcardProtected = "wildcard entry does not cover private/host address"
+)
+
+// lookupIPAddr resolves a hostname for DialAddress. A variable so tests can
+// answer without DNS.
+var lookupIPAddr = net.DefaultResolver.LookupIPAddr
+
+// isWildcardPattern reports whether an allowlist pattern (port already split
+// off) contains a wildcard and therefore does not name one host.
+func isWildcardPattern(pattern string) bool {
+	return strings.Contains(pattern, "*")
+}
+
 // splitHostPort splits "host:port", "[v6]:port", "host" and a bare IPv6
 // literal. A missing or invalid port yields 0.
 func splitHostPort(hostport string) (string, int) {
@@ -102,6 +118,59 @@ func deniedClass(ip net.IP, local []net.IP) string {
 	return ""
 }
 
+// privateRanges are private and internal ranges. A name allowed by an exact
+// entry may resolve into them (an intranet host is a legitimate thing to
+// allow), but a wildcard entry never reaches them (patch 11): "*" would
+// otherwise open every device on the LAN.
+var privateRanges = []*net.IPNet{
+	mustCIDR("10.0.0.0/8"),
+	mustCIDR("172.16.0.0/12"),
+	mustCIDR("192.168.0.0/16"),
+	mustCIDR("100.64.0.0/10"),
+	mustCIDR("fc00::/7"),
+}
+
+// protectedClass is deniedClass widened by the private ranges: the classes a
+// wildcard entry must not reach. IPv4-mapped addresses are judged by the IPv4
+// address they carry.
+func protectedClass(ip net.IP, local []net.IP) string {
+	if class := deniedClass(ip, local); class != "" {
+		return class
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	for _, r := range privateRanges {
+		if r.Contains(ip) {
+			return "private"
+		}
+	}
+	return ""
+}
+
+// exactNameAllowed reports whether host is allowed for port by an entry
+// without a wildcard. A name allowed only through wildcards gets the stricter
+// address check in DialAddress.
+func (e *Engine) exactNameAllowed(host string, port int) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	if len(e.config.AllowedHosts) == 0 {
+		// No allowlist at all: nothing was granted by a wildcard.
+		return true
+	}
+	for _, entry := range e.config.AllowedHosts {
+		pattern, entryPort := splitPatternPort(entry)
+		if entryPort != 0 && entryPort != port {
+			continue
+		}
+		if !isWildcardPattern(pattern) && matchGlob(pattern, host) {
+			return true
+		}
+	}
+	return false
+}
+
 // localAddresses lists the addresses assigned to this host's interfaces. A
 // service bound to 0.0.0.0 answers on each of them exactly as on loopback.
 // Read per call: interfaces come and go (tethering, VPN).
@@ -143,9 +212,14 @@ func (e *Engine) literalAllowed(ip net.IP, port int) bool {
 func (e *Engine) hostAddresses() []net.IP {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
+	return parseHostAddresses(e.config.HostAddresses)
+}
 
-	ips := make([]net.IP, 0, len(e.config.HostAddresses))
-	for _, s := range e.config.HostAddresses {
+// parseHostAddresses parses address strings; invalid entries are skipped.
+// Callers hold e.mu.
+func parseHostAddresses(list []string) []net.IP {
+	ips := make([]net.IP, 0, len(list))
+	for _, s := range list {
 		if ip := net.ParseIP(strings.Trim(s, "[]")); ip != nil {
 			ips = append(ips, ip)
 		}
@@ -165,16 +239,25 @@ func (e *Engine) guardEnabled() bool {
 // it on, a hostname is resolved once here, every address in a denied class is
 // dropped unless allowed as a literal, and the surviving address is returned --
 // the one that passed the check is the one dialed, there is no second lookup
-// for DNS to answer differently. IP literals pass unchanged: the allowlist
-// already named them.
+// for DNS to answer differently. IP literals pass unchanged: IsEndpointAllowed
+// already judged them.
+//
+// A name allowed only through wildcard entries (patch 11) is always resolved
+// here, guard or not, and the private ranges are dropped too (protectedClass):
+// "*" must not turn every LAN name into an open door. A name that also has an
+// exact entry keeps the behaviour above.
 func (e *Engine) DialAddress(ctx context.Context, host string, port int) (string, error) {
 	host = strings.Trim(host, "[]")
 	portStr := strconv.Itoa(port)
-	if !e.guardEnabled() || net.ParseIP(host) != nil {
+	if net.ParseIP(host) != nil {
+		return net.JoinHostPort(host, portStr), nil
+	}
+	wildcardOnly := !e.exactNameAllowed(host, port)
+	if !e.guardEnabled() && !wildcardOnly {
 		return net.JoinHostPort(host, portStr), nil
 	}
 
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	addrs, err := lookupIPAddr(ctx, host)
 	if err != nil {
 		return "", err
 	}
@@ -183,14 +266,21 @@ func (e *Engine) DialAddress(ctx context.Context, host string, port int) (string
 		return "", errx.With(ErrResolvedAddressDenied, ": %s resolved to no address", host)
 	}
 
+	classify := deniedClass
+	if wildcardOnly {
+		classify = protectedClass
+	}
 	local := append(localAddresses(), e.hostAddresses()...)
 	lastClass := ""
 	for _, a := range addrs {
-		class := deniedClass(a.IP, local)
+		class := classify(a.IP, local)
 		if class == "" || e.literalAllowed(a.IP, port) {
 			return net.JoinHostPort(a.IP.String(), portStr), nil
 		}
 		lastClass = class
+	}
+	if wildcardOnly {
+		return "", errx.With(ErrResolvedAddressDenied, ": %s resolved to a %s address; %s", host, lastClass, ReasonWildcardProtected)
 	}
 	return "", errx.With(ErrResolvedAddressDenied, ": %s resolved to a %s address", host, lastClass)
 }

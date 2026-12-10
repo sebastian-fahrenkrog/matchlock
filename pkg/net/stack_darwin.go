@@ -357,8 +357,8 @@ func (ns *NetworkStack) handleTCPConnection(r *tcp.ForwarderRequest) {
 		go ns.interceptor.HandleHTTPS(guestConn, dstIP, int(dstPort))
 	default:
 		host := fmt.Sprintf("%s:%d", dstIP, dstPort)
-		if !ns.policy.IsEndpointAllowed(dstIP, int(dstPort)) {
-			ns.emitBlockedEvent(host, "host not in allowlist")
+		if reason := ns.policy.EndpointRefusal(dstIP, int(dstPort)); reason != "" {
+			ns.emitBlockedEvent(host, reason)
 			guestConn.Close()
 			return
 		}
@@ -370,8 +370,8 @@ func (ns *NetworkStack) handlePassthrough(guestConn net.Conn, dstIP string, dstP
 	defer guestConn.Close()
 
 	host := net.JoinHostPort(dstIP, fmt.Sprintf("%d", dstPort))
-	if !ns.policy.IsEndpointAllowed(dstIP, dstPort) {
-		ns.emitBlockedEvent(host, "host not in allowlist")
+	if reason := ns.policy.EndpointRefusal(dstIP, dstPort); reason != "" {
+		ns.emitBlockedEvent(host, reason)
 		return
 	}
 

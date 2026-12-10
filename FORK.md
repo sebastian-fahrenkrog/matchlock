@@ -200,9 +200,10 @@ Klassen Loopback, unspecified, Link-Local (inkl. `169.254.169.254`), Multicast, 
 weitere Cloud-Metadaten-Endpunkte und **die eigenen Interface-Adressen des Hosts**. Gewählt
 wird genau die geprüfte Adresse, es gibt keinen zweiten Lookup; das TLS-Zertifikat wird
 weiter gegen den Namen geprüft. Private Netze (10/8, 192.168/16, …) bleiben erlaubt: ein
-Intranet-Name ist eine legitime Freigabe. Ausnahme: steht die Adresse selbst als Literal in
-der Allowlist (mit passendem Port), ist sie erlaubt — über den Namen gewinnt man dann nichts,
-was das Literal nicht schon gibt.
+Intranet-Name ist eine legitime Freigabe (gilt seit Patch 11 nur noch für Namen mit exaktem
+Eintrag, nicht für Namen, die allein ein Wildcard-Eintrag freigibt). Ausnahme: steht die
+Adresse selbst als Literal in der Allowlist (mit passendem Port), ist sie erlaubt — über den
+Namen gewinnt man dann nichts, was das Literal nicht schon gibt.
 
 ```
 HTTP/1.1 403 Forbidden
@@ -456,6 +457,65 @@ nur im MITM (443); der rohe Passthrough (22 und Co.) sieht keinen Header.
 | `pkg/net/http.go` | `hostMatchesServerName`, Abgleich in `HandleHTTPS` |
 | `cmd/matchlock/cmd_run.go`, `cmd_gate.go` | `--deny-request` |
 | `pkg/policy/denyrequest_test.go`, `pkg/net/http_blocked_test.go` | Regeln (Methode, Glob, Pfadbereinigung, kaputter Eintrag), Host-Abgleich |
+
+## Patch 11: Wildcard-Einträge öffnen keine geschützten Adressen
+
+**Warum.** Sandburg bekommt einen Lernmodus, der `--allow-host "*"` übergibt: alles soll
+erreichbar sein und mitgeschrieben werden. Sandburg setzt aber immer auch
+`--allow-private-ips` (Patch 1, die VM muss die Bastion-Ports auf der LAN-IP des Hosts
+erreichen). Bisher passte `matchGlob("*", host)` auch auf IP-Literale, und `DialAddress`
+ließ private Netze für Namen bewusst zu (Patch 6). Mit `*` hätte der Gast damit jeden Dienst
+auf dem Mac erreicht (jeder Port der Host-IP, nicht nur die freigegebenen), Loopback-nahe
+Klassen über Literale und jedes Gerät im LAN — direkt über `192.168.x.y` oder über einen
+Namen wie `fritz.box`, der auf eine private Adresse zeigt.
+
+**Regel.** Ein Wildcard-Eintrag (jedes Muster mit `*`: `*`, `*.github.com`, `example.*`)
+gibt nie eine **geschützte** Adresse frei; das tut nur ein exakter Literal-Eintrag (mit oder
+ohne Port). Geschützt sind die Klassen aus Patch 6 (`deniedRanges`: Loopback, unspecified,
+Link-Local inkl. Metadaten, Multicast, Broadcast, Cloud-Metadaten), die eigenen Adressen
+des Hosts (Interfaces und `HostAddresses`) und zusätzlich private/interne Netze: 10/8,
+172.16/12, 192.168/16, 100.64/10 (CGNAT), fc00::/7 — jeweils auch in IPv4-mapped-Form.
+
+- **IP-Literal als Ziel** (`EndpointRefusal`, `IsEndpointAllowed` ruft es auf): ein
+  Wildcard-Eintrag passt nicht, wenn die Adresse geschützt ist. Exakte Einträge sind
+  unverändert. Das gilt an allen vier Prüfstellen — HTTP (Host-Header oder Ziel-IP), HTTPS
+  (SNI oder Ziel-IP) und beide Passthrough-Pfade (`stack_darwin.go`, `proxy.go`), die immer
+  mit der Ziel-IP prüfen.
+- **Name als Ziel** (`DialAddress`): passt der Name für diesen Port auf **keinen** exakten
+  Eintrag, sondern nur auf Wildcards, löst der Proxy ihn selbst auf und verwirft geschützte
+  Adressen einschließlich der privaten Netze — außer die Adresse steht selbst als Literal mit
+  passendem Port in der Liste. Gewählt wird die geprüfte Adresse. Ein Name mit exaktem
+  Eintrag verhält sich wie bisher (privat erlaubt, Intranet-Namen bleiben möglich).
+  `DialAddress` ist der einzige Wählweg für Namen: HTTP und HTTPS (und damit WebSocket, das
+  über dieselbe Verbindung läuft) wählen über ihn; der HTTP-Verbindungspool enthält nur
+  Verbindungen, die vorher über ihn gewählt wurden. Der Passthrough sieht nie einen Namen.
+- **Unabhängig von `--guard-resolved-ips`.** Für Namen, die nur ein Wildcard freigibt, löst
+  `DialAddress` auch ohne Guard selbst auf und prüft; ohne Guard und mit exaktem Eintrag
+  bleibt es beim Wählen per Name wie bisher.
+
+Der Grund steht im 403 und im Audit:
+
+```
+X-Matchlock-Blocked: wildcard entry does not cover private/host address
+X-Matchlock-Blocked: resolved address denied: fritz.box resolved to a private address; wildcard entry does not cover private/host address
+```
+
+Bestehende Sandburg-Konfigurationen bleiben gültig: `*.claude.ai`, `*.anthropic.com`,
+`*.github.com`, `*.githubusercontent.com` zeigen auf öffentliche Adressen, exakte Namen
+verhalten sich wie vorher, `HOST_IP:port` ist ein exakter Literal-Eintrag.
+
+**Grenze (dokumentiert).** Ein öffentlicher Name des Hosts, der auf eine öffentliche Adresse
+zeigt, die nicht auf einem Interface des Hosts liegt (Port-Forwarding am Router), ist nicht
+geschützt. Mit `*` beantwortet der DNS-Filter (Patch 7) jede Anfrage; geschützt wird erst
+beim Verbinden. Ein Name, der nur über Wildcards erlaubt ist, wird jetzt einmal mehr vom
+Host aufgelöst, auch ohne Guard.
+
+| Datei | Änderung |
+|---|---|
+| `pkg/policy/engine.go` | `EndpointRefusal` (Wildcard überspringt geschützte Literale), `IsEndpointAllowed` darüber |
+| `pkg/policy/endpoint.go` | `privateRanges`, `protectedClass`, `exactNameAllowed`, Gründe `ReasonNotAllowed`/`ReasonWildcardProtected`, Resolver-Naht `lookupIPAddr`, `DialAddress` mit Wildcard-Regel |
+| `pkg/net/http.go`, `stack_darwin.go`, `proxy.go` | Grund aus `EndpointRefusal` statt festem „host not in allowlist" |
+| `pkg/policy/endpoint_test.go` | `*` gegen öffentliche, private, CGNAT-, ULA-, Metadaten-, Loopback- und Host-Adressen; Literal-Eintrag mit Port; Name nur über `*` vs. exakt; `*.github.com` öffentlich; mit und ohne Guard |
 
 ## Installation
 

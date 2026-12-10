@@ -164,8 +164,8 @@ func (tp *TransparentProxy) handlePassthrough(conn net.Conn, dstIP string, dstPo
 	defer conn.Close()
 
 	host := net.JoinHostPort(dstIP, fmt.Sprintf("%d", dstPort))
-	if !tp.policy.IsEndpointAllowed(dstIP, dstPort) {
-		tp.emitBlockedEvent(host, "host not in allowlist")
+	if reason := tp.policy.EndpointRefusal(dstIP, dstPort); reason != "" {
+		tp.emitBlockedEvent(host, reason)
 		return
 	}
 

@@ -63,10 +63,10 @@ func (i *HTTPInterceptor) HandleHTTP(guestConn net.Conn, dstIP string, dstPort i
 		}
 
 		hostOnly := stripPort(host)
-		if !i.policy.IsEndpointAllowed(hostOnly, dstPort) {
-			i.emitBlockedEvent(req, host, "host not in allowlist")
-			i.writeRecord(audit.Blocked(i.record(req, host), "host not in allowlist"))
-			writeBlocked(guestConn, host, "host not in allowlist")
+		if reason := i.policy.EndpointRefusal(hostOnly, dstPort); reason != "" {
+			i.emitBlockedEvent(req, host, reason)
+			i.writeRecord(audit.Blocked(i.record(req, host), reason))
+			writeBlocked(guestConn, host, reason)
 			return
 		}
 
@@ -190,10 +190,10 @@ func (i *HTTPInterceptor) HandleHTTPS(guestConn net.Conn, dstIP string, dstPort 
 		serverName = dstIP
 	}
 
-	if !i.policy.IsEndpointAllowed(serverName, dstPort) {
-		i.emitBlockedEvent(nil, serverName, "host not in allowlist")
-		i.writeRecord(audit.Blocked(&audit.Exchange{Host: serverName}, "host not in allowlist"))
-		answerBlockedTLS(tlsConn, serverName, "host not in allowlist")
+	if reason := i.policy.EndpointRefusal(serverName, dstPort); reason != "" {
+		i.emitBlockedEvent(nil, serverName, reason)
+		i.writeRecord(audit.Blocked(&audit.Exchange{Host: serverName}, reason))
+		answerBlockedTLS(tlsConn, serverName, reason)
 		return
 	}
 
