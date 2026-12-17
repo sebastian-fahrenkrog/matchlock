@@ -133,6 +133,9 @@ func init() {
 	runCmd.Flags().Bool("guard-resolved-ips", false, "Resolve allowed hostnames in the proxy and refuse loopback, link-local, metadata and this host's own addresses unless allowed as a literal")
 	runCmd.Flags().Bool("dns-allowlist", false, "Answer guest DNS queries only for names matching --allow-host and refuse the rest")
 	runCmd.Flags().StringArray("deny-request", nil, "Refuse a request on an allowed host before any secret is put in: \"METHOD HOST PATH-REGEX\" (METHOD * for any; can be repeated)")
+	runCmd.Flags().String("mask-registry", "", "Registry of secrets found at runtime (patch 12): placeholders in it are restored towards their source host")
+	runCmd.Flags().String("mask-service", "", "Unix socket of the masker that scans responses from --mask-host (patch 12)")
+	runCmd.Flags().StringArray("mask-host", nil, "Host whose responses are scanned by --mask-service and masked (repeatable)")
 	runCmd.Flags().StringArray("secret-from-file", nil, "Secret whose value is read from a file at request time (NAME=/path/to/file@host1,host2)")
 	runCmd.Flags().StringArray("secret-body-target", nil, "Allow a secret's placeholder to be replaced in the request body for a target: \"NAME=METHOD PATH-REGEX\" (e.g. \"PW=POST /auth/\"; form/json only; can be repeated)")
 	runCmd.Flags().String("audit-db", "", "Record every outbound request into this SQLite file (method, host, url, status, bytes, duration, blocked)")
@@ -237,6 +240,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	guardResolvedIPs, _ := cmd.Flags().GetBool("guard-resolved-ips")
 	dnsAllowlist, _ := cmd.Flags().GetBool("dns-allowlist")
 	denyRequests, _ := cmd.Flags().GetStringArray("deny-request")
+	dynamicMasking := dynamicMaskingFromFlags(cmd.Flags())
 	secretFromFiles, _ := cmd.Flags().GetStringArray("secret-from-file")
 	secretBodyTargets, _ := cmd.Flags().GetStringArray("secret-body-target")
 	auditDB, _ := cmd.Flags().GetString("audit-db")
@@ -433,6 +437,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 			GuardResolvedIPs: guardResolvedIPs,
 			DNSAllowlist:     dnsAllowlist,
 			DenyRequests:     denyRequests,
+			DynamicMasking:   dynamicMasking,
 			RecordPath:       recordPath,
 			NoNetwork:        noNetwork,
 			Intercept:        networkIntercept,

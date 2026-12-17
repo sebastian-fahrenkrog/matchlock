@@ -121,6 +121,45 @@ type NetworkConfig struct {
 	// key, a runner registration token, a webhook. An entry that does not
 	// parse fails Validate, so a broken deny never turns into no deny.
 	DenyRequests []string `json:"deny_requests,omitempty"`
+	// DynamicMasking masks secrets found at runtime (patch 12, sandburg's
+	// secretMasking): responses from Hosts are scanned by an external masker
+	// and placeholders from its registry are restored towards their source host.
+	DynamicMasking *DynamicMasking `json:"dynamic_masking,omitempty"`
+}
+
+// DynamicMasking configures patch 12. The masker (sandburg's bastion) owns
+// detection and the registry; the proxy only asks it and reads the registry.
+type DynamicMasking struct {
+	// Registry is the JSON file of found values the masker writes:
+	// {"entries": [{"placeholder", "value", "sources": [host...]}]}. It is
+	// re-read whenever it changes.
+	Registry string `json:"registry"`
+	// Service is the masker's unix socket. One newline-terminated JSON request
+	// per response: {"source": host, "data": base64} -> {"data": base64,
+	// "masked": n, "binary": bool, "error": "..."}.
+	Service string `json:"service"`
+	// Hosts whose responses are scanned (exact names or path.Match globs).
+	Hosts []string `json:"hosts"`
+	// Limit is the most bytes held for one scan; a larger text response is
+	// refused. 0 means DefaultDynamicMaskLimit.
+	Limit int64 `json:"limit,omitempty"`
+}
+
+// DefaultDynamicMaskLimit matches the bastion's output limit.
+const DefaultDynamicMaskLimit = 16 << 20
+
+// Validate refuses a DynamicMasking that would silently mask nothing.
+func (d *DynamicMasking) Validate() error {
+	if d == nil {
+		return nil
+	}
+	if d.Registry == "" || d.Service == "" {
+		return errx.With(ErrInvalidConfig, ": dynamic masking needs a registry and a service socket")
+	}
+	if len(d.Hosts) == 0 {
+		return errx.With(ErrInvalidConfig, ": dynamic masking needs at least one host to scan")
+	}
+	return nil
 }
 
 // ValidateDenyRequests checks every DenyRequests entry: three fields, a
@@ -259,6 +298,9 @@ func (n *NetworkConfig) Validate() error {
 		return err
 	}
 	if err := ValidateDenyRequests(n.DenyRequests); err != nil {
+		return err
+	}
+	if err := n.DynamicMasking.Validate(); err != nil {
 		return err
 	}
 	if !n.NoNetwork {

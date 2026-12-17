@@ -58,6 +58,9 @@ func init() {
 	f.Bool("guard-resolved-ips", false, "Refuse allowed names that resolve to loopback, link-local, metadata or host addresses")
 	f.Bool("dns-allowlist", false, "Answer DNS only for names matching --allow-host")
 	f.StringArray("deny-request", nil, "Refuse a request on an allowed host before any secret is put in: \"METHOD HOST PATH-REGEX\" (repeatable)")
+	f.String("mask-registry", "", "Registry of secrets found at runtime (patch 12)")
+	f.String("mask-service", "", "Unix socket of the masker that scans responses from --mask-host (patch 12)")
+	f.StringArray("mask-host", nil, "Host whose responses are scanned and masked (repeatable)")
 	f.StringSlice("host-address", nil, "Further addresses the resolved-IP guard treats as the host's own (repeatable)")
 	f.String("audit-db", "", "Record every outbound request into this SQLite file")
 	f.String("record", "", "Record full exchanges as JSONL")
@@ -143,6 +146,7 @@ func parseGateOptions(cmd *cobra.Command) (*gateOptions, error) {
 		GuardResolvedIPs: boolean("guard-resolved-ips"),
 		DNSAllowlist:     boolean("dns-allowlist"),
 		DenyRequests:     array("deny-request"),
+		DynamicMasking:   dynamicMaskingFromFlags(f),
 		HostAddresses:    slice("host-address"),
 		RecordPath:       str("record"),
 		Secrets:          secrets,

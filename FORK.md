@@ -517,6 +517,42 @@ Host aufgelöst, auch ohne Guard.
 | `pkg/net/http.go`, `stack_darwin.go`, `proxy.go` | Grund aus `EndpointRefusal` statt festem „host not in allowlist" |
 | `pkg/policy/endpoint_test.go` | `*` gegen öffentliche, private, CGNAT-, ULA-, Metadaten-, Loopback- und Host-Adressen; Literal-Eintrag mit Port; Name nur über `*` vs. exakt; `*.github.com` öffentlich; mit und ohne Guard |
 
+## Patch 12: Zur Laufzeit gefundene Geheimnisse (`--mask-*`)
+
+**Warum.** Sandburgs `secretMasking` ersetzt Geheimnisse, die der Agent von Kundenhosts liest,
+durch Platzhalter `SB_SECRET_<n>`. Für SSH- und SQL-Ausgaben macht das die Bastion. Was über
+HTTP kommt (eine API-Antwort mit Token, eine ausgelieferte Konfigurationsdatei), läuft am MITM
+vorbei; die statischen Secrets dieses Forks kennt man beim Start, diese Werte nicht.
+
+**Flags.** `--mask-registry FILE` (die Registry der Bastion: `{"entries": [{"placeholder",
+"value", "sources": [host…]}]}`), `--mask-service SOCKET` (Unix-Socket des Maskierers der
+Bastion), `--mask-host HOST` (wiederholbar, Glob wie `path.Match`). Für `run` und `gate`.
+Teilweise gesetzt → `ErrInvalidConfig`.
+
+**Antworten** (`pkg/policy/dynmask.go`, nach dem statischen Maskieren in `OnResponse`): von
+einem `--mask-host` wird der Body ganz gehalten (Limit 16 MiB), gzip ausgepackt, als eine
+JSON-Zeile `{"source", "data": base64}` an den Socket geschickt und durch die Antwort ersetzt;
+`Content-Length` neu, `Content-Encoding` weg, Header `X-Sandburg-Masked: <n>`. Binärtypen
+(Bild, Archiv, PDF, octet-stream …) und was der Maskierer als binär meldet, gehen ungeprüft
+durch (`X-Sandburg-Masked: unscanned-binary`, Entscheidung des Betreibers). Abgelehnt mit
+Grund: zu groß, Scan fehlgeschlagen oder Maskierer nicht erreichbar, andere
+`Content-Encoding`, `text/event-stream` (endet nie). Requests an diese Hosts bekommen
+`Accept-Encoding: identity` wie bei Body-Secrets.
+
+**Requests** (`OnRequest`, nach den statischen Secrets): ein Platzhalter aus der Registry wird
+nur zu einem Host aus seinen `sources` zurückgesetzt — Header, Query (URL-kodiert),
+Form-/JSON-/Text-Body (passend escaped, `Content-Length` neu); Multipart, Binär und
+komprimierte Bodies bleiben unverändert. Zu jedem anderen Host bleibt der Platzhalter einfach
+stehen: der Gast hatte den Wert nie, es gibt nichts zu verhindern, also kein `ErrSecretLeak`.
+
+**Registry** wird bei geänderter mtime/Größe neu gelesen; ist sie kurz unlesbar (die Bastion
+ersetzt sie per Rename), bleibt der letzte gute Stand. Ihre Werte gehen auch in `Redact` ein,
+damit ein Echo des zurückgesetzten Werts nicht im `--record` landet.
+
+**Gemessen** 17.12.2026 in einer VM (httpbin.org, postman-echo.com): maskiert, zur Quelle
+zurückgesetzt, zum anderen Host Platzhalter, der Wert in keinem Log; 54–116 ms pro Antwort.
+Tests: `go test ./pkg/policy -run Dynamic`.
+
 ## Installation
 
 ```bash

@@ -45,6 +45,9 @@ type Engine struct {
 	// front; an Engine built without validation refuses every request instead
 	// of guessing which secret was meant.
 	configErr error
+
+	// dyn is patch 12 (secrets found at runtime); nil when not configured.
+	dyn *dynamicMasker
 }
 
 // cachedSecret vermeidet, bei jedem Request die Platte anzufassen; die Datei
@@ -69,6 +72,7 @@ func NewEngine(config *api.NetworkConfig) *Engine {
 		bodyTargets:  make(map[string][]bodyTarget),
 		fileCache:    make(map[string]cachedSecret),
 		maskMatchers: make(map[string]*secretMatcher),
+		dyn:          newDynamicMasker(config.DynamicMasking),
 	}
 
 	e.configErr = duplicatePlaceholderError(config.Secrets)
@@ -335,7 +339,7 @@ func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error
 	// A host with a body-substitution secret must send responses the proxy can
 	// read and mask: force identity encoding and drop WebSocket compression so a
 	// reflected secret can be masked on the way back (see maskSecretsInResponse).
-	if e.hostHasBodySecret(host) {
+	if e.hostHasBodySecret(host) || e.dyn.scans(host) {
 		prepareBodySecretRequest(req)
 	}
 
@@ -421,6 +425,11 @@ func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error
 	e.replaceInRequest(req, headerPairs)
 	pending.finalize(req)
 
+	// Patch 12: placeholders of values found at runtime, towards their source.
+	if err := e.dyn.restoreRequest(req, host); err != nil {
+		return nil, err
+	}
+
 	return req, nil
 }
 
@@ -451,7 +460,12 @@ func (e *Engine) OnResponse(resp *http.Response, req *http.Request, host string)
 	if err != nil {
 		return nil, err
 	}
-	return e.maskSecretsInResponse(resp, host)
+	resp, err = e.maskSecretsInResponse(resp, host)
+	if err != nil {
+		return nil, err
+	}
+	// Patch 12: scan what the configured hosts send, after the static masking.
+	return e.dyn.maskResponse(resp, host)
 }
 
 // resolveValue liefert den aktuellen Wert eines Secrets. Bei dateibasierten
@@ -534,6 +548,9 @@ func (e *Engine) Redact(s string) string {
 		}
 		pats = append(pats, secretPattern{value: value, placeholder: secret.Placeholder})
 	}
+	// Patch 12: values found at runtime go out restored towards their source,
+	// and an echo would put them in the recording just the same.
+	pats = append(pats, e.dyn.redactPatterns()...)
 	if len(pats) == 0 {
 		return s
 	}
