@@ -686,82 +686,133 @@ const (
 // never-ending response cannot keep others from being masked. When every cache
 // is busy a scan waits; it never proceeds unmasked. Total table memory is at
 // most slots * budget however many responses, hosts or sandboxes are active.
+//
+// Waiters are served first come, first served: a released cache is handed
+// straight to the oldest waiter, so a scan that keeps coming back for more
+// cannot overtake one that has been waiting. A long scan gives its cache back
+// between slices of work while others wait (see scanner.yield), so the wait is
+// bounded by a few slices, not by the longest body in the queue.
+//
+// A free cache is chosen by affinity: the one already warm for the program,
+// else the one used least recently. Two programs taking turns then keep a
+// cache each instead of rebuilding a shared one on every Read.
 type cachePool struct {
 	slots  []cacheSlot
 	budget int
+	clock  atomic.Uint64 // use counter for least-recently-used choice
 
-	mu      sync.Mutex
-	cond    *sync.Cond
-	waiters atomic.Int32
+	mu     sync.Mutex
+	queue  []chan int // waiters, oldest first; each receives a slot index
+	nwait  atomic.Int32
+	builds atomic.Int64 // caches built, for tests
 }
 
 type cacheSlot struct {
-	busy  atomic.Bool
-	owner atomic.Pointer[nfaProg] // program the cache is warm for; advisory
-	c     *matchCache             // touched only while busy is held
+	busy    atomic.Bool
+	owner   atomic.Pointer[nfaProg] // program the cache is warm for; advisory
+	lastUse atomic.Uint64           // pool clock at the last acquire
+	c       *matchCache             // touched only while busy is held
 }
 
 func newCachePool(slots, budget int) *cachePool {
-	p := &cachePool{slots: make([]cacheSlot, slots), budget: budget}
-	p.cond = sync.NewCond(&p.mu)
-	return p
+	return &cachePool{slots: make([]cacheSlot, slots), budget: budget}
 }
 
 // maskPool is the process-wide pool. A variable so tests can run against a
 // pool of their own size.
 var maskPool = newCachePool(maskCacheSlots, maskCacheBudget)
 
+// tryPick claims a free slot, preferring the hinted one (the slot the caller
+// used last) and any other slot warm for prog, then the least recently used.
+// It returns -1 when every slot is busy.
 func (p *cachePool) tryPick(prog *nfaProg, hint int) int {
-	if hint >= 0 && hint < len(p.slots) && p.slots[hint].busy.CompareAndSwap(false, true) {
+	if hint >= 0 && hint < len(p.slots) && p.slots[hint].owner.Load() == prog &&
+		p.slots[hint].busy.CompareAndSwap(false, true) {
 		return hint
 	}
-	// Prefer a cache already warm for this program, then an unused one, and only
-	// then take over another program's.
-	for pass := 0; pass < 3; pass++ {
-		for i := range p.slots {
-			sl := &p.slots[i]
-			owner := sl.owner.Load()
-			if (pass == 0 && owner != prog) || (pass == 1 && owner != nil) {
-				continue
-			}
-			if sl.busy.CompareAndSwap(false, true) {
-				return i
-			}
+	for i := range p.slots {
+		sl := &p.slots[i]
+		if sl.owner.Load() == prog && sl.busy.CompareAndSwap(false, true) {
+			return i
 		}
 	}
-	return -1
+	for {
+		best := -1
+		var bestUse uint64
+		for i := range p.slots {
+			sl := &p.slots[i]
+			if sl.busy.Load() {
+				continue
+			}
+			if u := sl.lastUse.Load(); best < 0 || u < bestUse {
+				best, bestUse = i, u
+			}
+		}
+		if best < 0 {
+			return -1
+		}
+		if p.slots[best].busy.CompareAndSwap(false, true) {
+			return best
+		}
+	}
 }
 
 // acquire borrows a cache bound to prog, waiting for one if all are in use.
 // hint is the slot the caller used last (or -1).
 func (p *cachePool) acquire(prog *nfaProg, hint int) (*matchCache, int) {
-	i := p.tryPick(prog, hint)
+	i := -1
+	if p.nwait.Load() == 0 {
+		i = p.tryPick(prog, hint)
+	}
 	if i < 0 {
 		p.mu.Lock()
-		p.waiters.Add(1)
-		for i = p.tryPick(prog, hint); i < 0; i = p.tryPick(prog, hint) {
-			p.cond.Wait()
+		if len(p.queue) == 0 {
+			i = p.tryPick(prog, hint)
 		}
-		p.waiters.Add(-1)
-		p.mu.Unlock()
+		if i < 0 {
+			ch := make(chan int, 1)
+			p.queue = append(p.queue, ch)
+			p.nwait.Add(1)
+			p.mu.Unlock()
+			i = <-ch
+		} else {
+			p.mu.Unlock()
+		}
 	}
 	sl := &p.slots[i]
+	sl.lastUse.Store(p.clock.Add(1))
 	if sl.c == nil || sl.c.prog != prog {
 		sl.c = nil // drop the old tables before building new ones
 		sl.c = newMatchCache(prog, p.budget)
 		sl.owner.Store(prog)
+		p.builds.Add(1)
 	}
 	return sl.c, i
 }
 
+// release returns slot i: to the oldest waiter if there is one (the slot stays
+// busy and changes hands), otherwise to the free slots. Both happen under mu,
+// so a scan that has just found every slot busy and queued up cannot miss it.
 func (p *cachePool) release(i int) {
-	p.slots[i].busy.Store(false)
-	if p.waiters.Load() > 0 {
-		p.mu.Lock()
-		p.cond.Signal()
+	p.mu.Lock()
+	if len(p.queue) > 0 {
+		ch := p.queue[0]
+		p.queue[0] = nil
+		p.queue = p.queue[1:]
+		p.nwait.Add(-1)
 		p.mu.Unlock()
+		ch <- i
+		return
 	}
+	p.slots[i].busy.Store(false)
+	p.mu.Unlock()
 }
+
+// contended reports whether a scan is waiting for a cache.
+func (p *cachePool) contended() bool { return p.nwait.Load() > 0 }
+
+// queued is the number of scans waiting for a cache.
+func (p *cachePool) queued() int { return int(p.nwait.Load()) }
 
 // memBytes sums what the pool's caches own. Only meaningful while no scan runs.
 func (p *cachePool) memBytes() int {

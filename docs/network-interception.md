@@ -290,9 +290,16 @@ their placeholder; within one overlapping stretch a secret's placeholder appears
 once.
 
 The same order question exists on the request side (placeholder → value) and
-in the redaction of the audit log (value → placeholder); both now replace all
-secrets in a single pass, longest first, so the outcome no longer depends on map
-order when one placeholder or value contains another.
+in the redaction of the audit log (value → placeholder). The request side
+replaces all placeholders in a single pass, longest first. Two secrets with the
+**same placeholder** cannot both be meant: the configuration is refused
+(`ErrInvalidConfig`, at config time and, for an engine built without
+validation, on every request), instead of the first name silently winning.
+Redaction of the audit log runs the same automaton as response masking, over all
+secrets at once: when the end of one value is the beginning of another
+(`erstes-geheim` and `geheim-zweites` in `erstes-geheim-zweites`) the stretch
+becomes both placeholders with no remainder (a longest-first replacement left
+`<A>-zweites`), and encoded reflections of a value are redacted as well.
 
 A short value would match unrelated bytes and corrupt responses, so a
 body-replacement value must be at least 8 **bytes** — bytes of the value as
@@ -341,7 +348,18 @@ it waits for the network. So:
 - table memory is at most 4 × 24 MiB = 96 MiB however many responses, hosts or
   sandboxes are active; ordinary responses use a few hundred KiB of it;
 - when all four caches are busy a scan **waits** for one; it never runs without
-  masking and no response is dropped;
+  masking and no response is dropped. Waiters are served **in the order they
+  arrived** (a released cache goes straight to the oldest waiter), and a long
+  scan gives its cache back every 5 ms of work while others wait, then queues up
+  again. A new small response next to 24–50 hostile ones waits a few
+  milliseconds (measured up to 55 ms; before, up to 8.7 s, because a scan that
+  kept coming back could overtake a waiting one, and a 1 MiB hostile body held
+  its cache for a second);
+- a free cache is picked by **affinity**: the one already built for this
+  secret set, else the least recently used. Two responses with different
+  secrets that read in turn therefore keep a cache each (before, both took the
+  same one and rebuilt it on every read: 6 s instead of 0.1 s per 10 MiB at
+  16-byte reads);
 - a slow or never-ending response (SSE, a stalled download) holds no cache while
   it is idle, so it cannot block the others;
 - besides the tables a streamed response needs its 32 KiB read buffer plus what
@@ -399,7 +417,11 @@ frames stay uncompressed). Handling by response shape:
 - **`Content-Length` above 1 MiB:** masked as a stream, so the size of a
   response does not decide how much memory masking needs. The masked length is
   not known in advance: the response reaches the guest **without
-  `Content-Length`**, delimited by the end of the connection.
+  `Content-Length`**, as `Transfer-Encoding: chunked` (see "unknown length"
+  below).
+- **No body by definition** (`HEAD`, 1xx, 204, 304): only the headers are
+  masked; the upstream `Content-Length` is passed on unchanged and the
+  connection stays open for the next request.
 - **gzip:** decoded, then masked as a stream. The guest receives the
   **decompressed** body, **without `Content-Encoding`** and without
   `Content-Length`, whatever the upstream sent. (The request already asked for
@@ -408,7 +430,19 @@ frames stay uncompressed). Handling by response shape:
   that holds back only a live beginning of the value (see above), so a value
   spanning a chunk boundary is still caught and the stream keeps flowing.
 - **A response that breaks off:** what was received is still masked and passed
-  on, including what was held back; then the guest sees the error.
+  on, including what was held back; then the guest sees the error. Every body
+  whose length is not known up front (a masked body above 1 MiB, a chunked or
+  connection-delimited upstream body, with or without a body secret) goes to an
+  HTTP/1.1 client **chunked** with `Connection: close`; only a clean end of the
+  upstream body writes the terminating `0` chunk (followed by the trailers,
+  masked), so a body the upstream breaks off ends without it and curl (exit 18)
+  and Go's client (`unexpected EOF`) report the truncation instead of a short,
+  seemingly complete body. An HTTP/1.0 client cannot take chunks; its body ends
+  with the connection, so after a break-off the proxy **resets** the connection
+  (TCP RST, once what it wrote has been acknowledged — a reset that overtakes
+  queued data is lost by macOS about every second time) rather than closing it
+  in order. Over TLS the connection is torn down beneath TLS, without
+  `close_notify`.
 - **Any other content coding** (e.g. brotli) that survives the forced identity
   is refused (`ErrResponseMask`) rather than passed through unmasked — the safe
   side.

@@ -39,6 +39,12 @@ type Engine struct {
 	// Guarded by its own mutex so it can be filled while e.mu is held as RLock.
 	maskMu       sync.Mutex
 	maskMatchers map[string]*secretMatcher
+
+	// configErr is a configuration the Engine cannot apply safely (two
+	// secrets sharing one placeholder). NetworkConfig.Validate refuses it up
+	// front; an Engine built without validation refuses every request instead
+	// of guessing which secret was meant.
+	configErr error
 }
 
 // cachedSecret vermeidet, bei jedem Request die Platte anzufassen; die Datei
@@ -65,6 +71,8 @@ func NewEngine(config *api.NetworkConfig) *Engine {
 		maskMatchers: make(map[string]*secretMatcher),
 	}
 
+	e.configErr = duplicatePlaceholderError(config.Secrets)
+
 	for name, secret := range config.Secrets {
 		if secret.Placeholder == "" {
 			// Set only the placeholder; copying field-by-field here silently
@@ -79,6 +87,29 @@ func NewEngine(config *api.NetworkConfig) *Engine {
 	}
 
 	return e
+}
+
+// duplicatePlaceholderError reports two secrets that were given the same
+// placeholder, or nil. Only explicit placeholders can collide; generated ones
+// are random.
+func duplicatePlaceholderError(secrets map[string]api.Secret) error {
+	names := make([]string, 0, len(secrets))
+	for name := range secrets {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	owner := make(map[string]string, len(names))
+	for _, name := range names {
+		ph := secrets[name].Placeholder
+		if ph == "" {
+			continue
+		}
+		if first, dup := owner[ph]; dup {
+			return errx.With(api.ErrInvalidConfig, ": secrets %q and %q share the placeholder %q", first, name, ph)
+		}
+		owner[ph] = name
+	}
+	return nil
 }
 
 // SetNetworkHookInvoker overrides the SDK-local network hook invoker.
@@ -286,6 +317,10 @@ func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error
 
 	host = strings.Split(host, ":")[0]
 
+	if e.configErr != nil {
+		return nil, e.configErr
+	}
+
 	// A denied request is refused before any secret goes in (patch 10): the
 	// placeholder stays a placeholder, and the reason names the rule so the
 	// agent asks for the right thing instead of probing.
@@ -469,12 +504,20 @@ func (e *Engine) Redact(s string) string {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
-	// One pass over all values, the longest first: replacing them one after the
-	// other in map order would let a value that is the beginning of another be
-	// replaced first and leave the rest of the longer one in the log.
-	type pair struct{ name, value, placeholder string }
-	var pairs []pair
-	for name, secret := range e.config.Secrets {
+	// One automaton over all values, the same kind the response side uses:
+	// leftmost-longest over every secret at once, overlapping occurrences
+	// masked as one stretch. Replacing values one after the other (or even
+	// longest first in one pass) leaves the rest of a value whose beginning
+	// overlaps the end of another in the log. Encoded reflections (URL, JSON,
+	// HTML, Base64) are caught as well.
+	names := make([]string, 0, len(e.config.Secrets))
+	for name := range e.config.Secrets {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var pats []secretPattern
+	for _, name := range names {
+		secret := e.config.Secrets[name]
 		if secret.Placeholder == "" {
 			continue
 		}
@@ -489,22 +532,16 @@ func (e *Engine) Redact(s string) string {
 		if value == "" {
 			continue
 		}
-		pairs = append(pairs, pair{name, value, secret.Placeholder})
+		pats = append(pats, secretPattern{value: value, placeholder: secret.Placeholder})
 	}
-	if len(pairs) == 0 {
+	if len(pats) == 0 {
 		return s
 	}
-	sort.Slice(pairs, func(i, j int) bool {
-		if len(pairs[i].value) != len(pairs[j].value) {
-			return len(pairs[i].value) > len(pairs[j].value)
-		}
-		return pairs[i].name < pairs[j].name
-	})
-	oldnew := make([]string, 0, 2*len(pairs))
-	for _, p := range pairs {
-		oldnew = append(oldnew, p.value, p.placeholder)
+	m := e.matcherFor(pats)
+	if m == nil {
+		return s
 	}
-	return strings.NewReplacer(oldnew...).Replace(s)
+	return string(m.maskAll([]byte(s)))
 }
 
 func (e *Engine) isSecretAllowedForHost(secretName, host string) bool {

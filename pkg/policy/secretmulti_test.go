@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -150,6 +151,49 @@ func TestEngine_Redact_IndependentOfSecretOrder(t *testing.T) {
 		pa, pb, pc := e.GetPlaceholder("A"), e.GetPlaceholder("B"), e.GetPlaceholder("C")
 		got := e.Redact("x=geheim-wert-lang99;y=geheim-wert;z=wert-lang99;")
 		require.Equalf(t, "x="+pb+";y="+pa+";z="+pc+";", got, "run %d", i)
+	}
+}
+
+// Redact runs the same one-pass automaton as the response side: when the end of
+// one value is the beginning of another, neither leaves a remainder in the log.
+// Encoded reflections (URL, JSON) are redacted too.
+func TestEngine_Redact_OverlappingValuesLeaveNoRemainder(t *testing.T) {
+	for i := 0; i < mapOrderRuns; i++ {
+		e := NewEngine(&api.NetworkConfig{Secrets: map[string]api.Secret{
+			"A": {Value: "erstes-geheim"},
+			"B": {Value: "geheim-zweites"},
+		}})
+		pa, pb := e.GetPlaceholder("A"), e.GetPlaceholder("B")
+		got := e.Redact("x=erstes-geheim-zweites;y=geheim-zweites-erstes-geheim;z=%22erstes-geheim%22;")
+		for _, part := range []string{"erstes", "zweites", "geheim"} {
+			require.NotContainsf(t, got, part, "run %d: %q", i, got)
+		}
+		require.Equalf(t, "x="+pa+pb+";y="+pb+"-"+pa+";z=%22"+pa+"%22;", got, "run %d", i)
+	}
+}
+
+// Two secrets with one placeholder cannot both be substituted: whichever name
+// came first would win. The configuration is refused, and an Engine built
+// without validation fails closed instead of guessing.
+func TestEngine_IdenticalPlaceholdersAreRefused(t *testing.T) {
+	secrets := func() map[string]api.Secret {
+		return map[string]api.Secret{
+			"A": {Value: "wert-A-12345", Placeholder: "PH_SAME", Hosts: []string{"api.example.com"}},
+			"B": {Value: "wert-B-67890", Placeholder: "PH_SAME", Hosts: []string{"api.example.com"}},
+		}
+	}
+	cfg := &api.NetworkConfig{Secrets: secrets()}
+	err := cfg.Validate()
+	require.Error(t, err)
+	assert.ErrorIs(t, err, api.ErrInvalidConfig)
+
+	for i := 0; i < 20; i++ {
+		e := NewEngine(&api.NetworkConfig{Secrets: secrets()})
+		req := bodyReq("GET", "/x", "", "")
+		req.Header.Set("Authorization", "Bearer PH_SAME")
+		_, err := e.OnRequest(req, "api.example.com")
+		require.Errorf(t, err, "run %d", i)
+		assert.ErrorIs(t, err, api.ErrInvalidConfig)
 	}
 }
 
@@ -518,5 +562,50 @@ func TestSecretMask_OverlappingSecretsStreamEqualsBuffered(t *testing.T) {
 				}
 			}()
 		}
+	}
+}
+
+// A response that has no body by definition -- to HEAD, or 1xx/204/304 -- keeps
+// its Content-Length: it describes the resource, not bytes on this connection,
+// and there is nothing to mask in a body. Only the headers are masked. Before,
+// a HEAD above 1 MiB lost its Content-Length (the proxy then had to close the
+// connection) and one below got "Content-Length: 0".
+func TestMaskSecretsInResponse_BodylessKeepsContentLength(t *testing.T) {
+	v := "geheim-wert-1234"
+	e, ph := bodySecretEngine(t, v, "POST /post")
+	for _, tc := range []struct {
+		method string
+		status int
+		length int64
+	}{
+		{"HEAD", 200, 2 << 20},
+		{"HEAD", 200, 4096},
+		{"HEAD", 200, 1 << 20},
+		{"GET", 304, 2 << 20},
+		{"GET", 204, 0},
+	} {
+		t.Run(fmt.Sprintf("%s %d %d", tc.method, tc.status, tc.length), func(t *testing.T) {
+			req, err := http.NewRequest(tc.method, "https://app.guestoo.de/x", nil)
+			require.NoError(t, err)
+			resp := &http.Response{
+				StatusCode: tc.status, ProtoMajor: 1, ProtoMinor: 1, Request: req,
+				Header:        http.Header{"X-Echo": {v}},
+				ContentLength: tc.length,
+				Body:          http.NoBody,
+			}
+			if tc.length > 0 {
+				resp.Header.Set("Content-Length", strconv.FormatInt(tc.length, 10))
+			}
+			out, err := e.OnResponse(resp, req, "app.guestoo.de")
+			require.NoError(t, err)
+			assert.Equal(t, tc.length, out.ContentLength)
+			if tc.length > 0 {
+				assert.Equal(t, strconv.FormatInt(tc.length, 10), out.Header.Get("Content-Length"))
+			}
+			assert.Equal(t, ph, out.Header.Get("X-Echo"))
+			b, err := io.ReadAll(out.Body)
+			require.NoError(t, err)
+			assert.Empty(t, b)
+		})
 	}
 }

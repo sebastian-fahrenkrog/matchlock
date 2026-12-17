@@ -323,6 +323,17 @@ func (m *multiCloseReader) Close() error {
 	return err
 }
 
+// ResponseHasNoBody reports whether resp cannot carry a body by definition
+// (RFC 9112 section 6.3): the answer to a HEAD request, or status 1xx, 204 or
+// 304.
+func ResponseHasNoBody(resp *http.Response) bool {
+	if resp.Request != nil && resp.Request.Method == http.MethodHead {
+		return true
+	}
+	s := resp.StatusCode
+	return (s >= 100 && s < 200) || s == http.StatusNoContent || s == http.StatusNotModified
+}
+
 // maxBufferedMaskBody is the largest Content-Length response that is read into
 // memory to be masked, which lets it keep a definite length. A longer one is
 // masked as a stream instead, so what one response can hold in memory does not
@@ -414,7 +425,11 @@ func (e *Engine) maskSecretsInResponse(resp *http.Response, host string) (*http.
 
 	maskHTTPHeader(resp.Header, matcher)
 
-	if resp.Body == nil {
+	// A response to HEAD, and a 1xx/204/304, has no body whatever its headers
+	// say. Its Content-Length describes the resource, not bytes that follow, so
+	// it is passed on unchanged: there is nothing to mask, and dropping it would
+	// make the proxy close the connection for no reason.
+	if resp.Body == nil || ResponseHasNoBody(resp) {
 		maskHTTPHeader(resp.Trailer, matcher)
 		return resp, nil
 	}

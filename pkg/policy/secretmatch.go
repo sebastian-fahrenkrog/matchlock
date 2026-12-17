@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -654,9 +655,10 @@ const (
 )
 
 type scanner struct {
-	m    *secretMatcher
-	c    *matchCache // borrowed for the duration of one run
-	slot int         // pool slot used last
+	m     *secretMatcher
+	c     *matchCache // borrowed for the duration of one run
+	slot  int         // pool slot used last
+	since time.Time   // when c was borrowed
 
 	buf     []byte // window; everything before buf[hold] is decided
 	own     []byte // the scanner's own storage while buf is borrowed (see feed)
@@ -696,12 +698,35 @@ func newScanner(m *secretMatcher) scanner {
 
 func (sc *scanner) attach() {
 	sc.c, sc.slot = maskPool.acquire(sc.m.prog, sc.slot)
+	sc.since = time.Now()
 	if sc.fs != dfaStart && sc.fsEpoch != sc.c.find.epoch {
 		// The table was reset or given to another matcher since the last run.
-		// Every thread live at fed started at or after hold, so replaying from
-		// there restores the position exactly.
-		sc.fs = sc.c.replayFind(sc.buf[sc.hold:sc.fed])
+		// Every thread live at fed started at or after hold and after last, and
+		// none can have consumed maxLen bytes, so replaying from the latest of
+		// the three restores the position exactly.
+		from := max(sc.hold, sc.last, sc.fed-sc.m.maxLen, 0)
+		sc.fs = sc.c.replayFind(sc.buf[from:sc.fed])
 	}
+}
+
+const (
+	// yieldAfter is how long a scan keeps its cache while others wait for one.
+	yieldAfter = 5 * time.Millisecond
+	// yieldBytes is how far the unanchored DFA runs before the scan checks
+	// whether to give its cache back.
+	yieldBytes = 16 << 10
+)
+
+// yield gives the cache back between two slices of work when another scan is
+// waiting and this one has held it for yieldAfter, then queues up for one
+// again. The pool serves waiters in order, so a large hostile body is scanned
+// in turns with everything else instead of blocking it until it is done.
+func (sc *scanner) yield() {
+	if !maskPool.contended() || time.Since(sc.since) < yieldAfter {
+		return
+	}
+	sc.detach()
+	sc.attach()
 }
 
 func (sc *scanner) detach() {
@@ -898,9 +923,14 @@ func (sc *scanner) run(mode scanMode) {
 				sc.last = sc.fed
 			}
 		}
+		sc.yield()
+		end := min(len(sc.buf), sc.fed+yieldBytes)
 		var hit bool
-		sc.fed, sc.fs, sc.last, hit = sc.c.runFind(sc.buf, sc.fed, sc.fs, sc.last)
+		sc.fed, sc.fs, sc.last, hit = sc.c.runFind(sc.buf[:end], sc.fed, sc.fs, sc.last)
 		if !hit {
+			if sc.fed < len(sc.buf) {
+				continue
+			}
 			break
 		}
 		if sc.fed > sc.cover {

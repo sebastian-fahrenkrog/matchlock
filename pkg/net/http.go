@@ -135,11 +135,11 @@ func (i *HTTPInterceptor) HandleHTTP(guestConn net.Conn, dstIP string, dstPort i
 			audit.CaptureResponse(exchange, modifiedResp, true, time.Since(start))
 			i.writeRecord(exchange)
 			i.emitEvent(modifiedReq, modifiedResp, host, time.Since(start))
-			err := writeResponseHeadersAndStreamBody(guestConn, modifiedResp)
+			err := writeResponseHeadersAndStreamBody(guestConn, modifiedResp, req)
 			resp.Body.Close()
 			pc.conn.Close()
 			if err != nil {
-				return
+				endBrokenStream(guestConn, modifiedResp, req)
 			}
 			return
 		}
@@ -279,8 +279,9 @@ func (i *HTTPInterceptor) HandleHTTPS(guestConn net.Conn, dstIP string, dstPort 
 			audit.CaptureResponse(exchange, modifiedResp, true, time.Since(start))
 			i.writeRecord(exchange)
 			i.emitEvent(modifiedReq, modifiedResp, serverName, time.Since(start))
-			if err := writeResponseHeadersAndStreamBody(tlsConn, modifiedResp); err != nil {
+			if err := writeResponseHeadersAndStreamBody(tlsConn, modifiedResp, req); err != nil {
 				resp.Body.Close()
+				endBrokenStream(guestConn, modifiedResp, req)
 				return
 			}
 			resp.Body.Close()
@@ -594,7 +595,16 @@ func writeResponseHead(conn net.Conn, resp *http.Response) error {
 	return bw.Flush()
 }
 
+// isStreamingResponse reports whether a response body is relayed as it
+// arrives instead of through http.Response.Write: event streams, chunked
+// bodies and every body whose length is not known up front (a masked body
+// above the buffering limit is one). A response that cannot have a body (HEAD,
+// 1xx, 204, 304) never is: it has nothing to stream and keeps its headers as
+// they are.
 func isStreamingResponse(resp *http.Response) bool {
+	if policy.ResponseHasNoBody(resp) {
+		return false
+	}
 	ct := resp.Header.Get("Content-Type")
 	if strings.HasPrefix(ct, "text/event-stream") {
 		return true
@@ -604,21 +614,44 @@ func isStreamingResponse(resp *http.Response) bool {
 			return true
 		}
 	}
-	if resp.ContentLength == -1 && resp.ProtoMajor == 1 && resp.ProtoMinor == 1 {
-		return true
-	}
-	return false
+	return resp.ContentLength < 0
 }
 
-func writeResponseHeadersAndStreamBody(conn net.Conn, resp *http.Response) error {
-	bw := bufio.NewWriterSize(conn, 4*1024)
+// writeResponseHeadersAndStreamBody relays a response whose body is passed on
+// as it arrives. The proxy closes the connection afterwards and says so.
+//
+// The guest must be able to tell a complete body from one the upstream broke
+// off. A body of known length keeps its Content-Length. Any other body goes to
+// an HTTP/1.1 client chunked: only a clean end of the upstream body writes the
+// terminating chunk (and the trailers, masked by then), so a broken-off one
+// ends without it and every client reports the truncation. An HTTP/1.0 client
+// cannot take chunks; its body ends with the connection, so on an error the
+// connection is reset instead of closed in order (endBrokenStream).
+//
+// It returns an error when the body did not end cleanly; the caller then ends
+// the connection with endBrokenStream.
+func writeResponseHeadersAndStreamBody(conn net.Conn, resp *http.Response, guestReq *http.Request) error {
+	chunked := resp.ContentLength < 0 && guestReq != nil && guestReq.ProtoAtLeast(1, 1)
+	header := resp.Header.Clone()
+	if header == nil {
+		header = http.Header{}
+	}
+	major, minor := resp.ProtoMajor, resp.ProtoMinor
+	if resp.ContentLength < 0 {
+		header.Del("Content-Length")
+	}
+	if chunked {
+		header.Set("Transfer-Encoding", "chunked")
+		major, minor = 1, 1 // chunks need an HTTP/1.1 response
+	}
+	header.Set("Connection", "close")
 
-	statusLine := fmt.Sprintf("HTTP/%d.%d %d %s\r\n", resp.ProtoMajor, resp.ProtoMinor, resp.StatusCode, http.StatusText(resp.StatusCode))
+	bw := bufio.NewWriterSize(conn, 32*1024)
+	statusLine := fmt.Sprintf("HTTP/%d.%d %d %s\r\n", major, minor, resp.StatusCode, http.StatusText(resp.StatusCode))
 	if _, err := bw.WriteString(statusLine); err != nil {
 		return err
 	}
-
-	if err := resp.Header.Write(bw); err != nil {
+	if err := header.Write(bw); err != nil {
 		return err
 	}
 	if _, err := bw.WriteString("\r\n"); err != nil {
@@ -628,19 +661,66 @@ func writeResponseHeadersAndStreamBody(conn net.Conn, resp *http.Response) error
 		return err
 	}
 
-	buf := make([]byte, 4*1024)
+	buf := make([]byte, 32*1024)
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
-			if _, writeErr := conn.Write(buf[:n]); writeErr != nil {
-				return writeErr
+			if err := writeStreamPiece(bw, buf[:n], chunked); err != nil {
+				return err
 			}
 		}
-		if readErr != nil {
-			if readErr == io.EOF {
-				return nil
-			}
+		if readErr == nil {
+			continue
+		}
+		if readErr != io.EOF {
 			return readErr
 		}
+		if chunked {
+			// The trailers are complete (and masked) only now.
+			if _, err := bw.WriteString("0\r\n"); err != nil {
+				return err
+			}
+			if err := resp.Trailer.Write(bw); err != nil {
+				return err
+			}
+			if _, err := bw.WriteString("\r\n"); err != nil {
+				return err
+			}
+		}
+		return bw.Flush()
 	}
+}
+
+// writeStreamPiece writes p, as one chunk if chunked, and flushes so an event
+// stream is not held back.
+func writeStreamPiece(bw *bufio.Writer, p []byte, chunked bool) error {
+	if chunked {
+		if _, err := fmt.Fprintf(bw, "%x\r\n", len(p)); err != nil {
+			return err
+		}
+	}
+	if _, err := bw.Write(p); err != nil {
+		return err
+	}
+	if chunked {
+		if _, err := bw.WriteString("\r\n"); err != nil {
+			return err
+		}
+	}
+	return bw.Flush()
+}
+
+// endBrokenStream ends the guest connection after a streamed body broke off.
+// rawConn is the connection beneath any TLS layer. A chunked body lacks its
+// terminating chunk and a Content-Length body its remaining bytes, so an
+// orderly close already reads as truncated. A body framed only by the end of
+// the connection (HTTP/1.0 client) needs a reset; over TLS the missing
+// close_notify alone would be enough for a careful client, the reset makes it
+// unmistakable for all of them.
+func endBrokenStream(rawConn net.Conn, resp *http.Response, guestReq *http.Request) {
+	if resp.ContentLength < 0 && (guestReq == nil || !guestReq.ProtoAtLeast(1, 1)) {
+		abortConn(rawConn)
+		return
+	}
+	_ = rawConn.Close()
 }

@@ -334,6 +334,28 @@ func NewNetworkStack(cfg *Config) (*NetworkStack, error) {
 	return ns, nil
 }
 
+// abortableGuestConn lets the interceptor reset a guest connection (see
+// abortConn) instead of closing it in order.
+type abortableGuestConn struct {
+	*gonet.TCPConn
+	ep tcpip.Endpoint
+}
+
+// Abort resets the connection once what was written has been acknowledged
+// (bounded by abortDrainLimit), so the reset does not overtake queued data.
+func (c *abortableGuestConn) Abort() {
+	deadline := time.Now().Add(abortDrainLimit)
+	for time.Now().Before(deadline) {
+		n, err := c.ep.GetSockOptInt(tcpip.SendQueueSizeOption)
+		if err != nil || n == 0 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	c.ep.Abort()
+	_ = c.TCPConn.Close()
+}
+
 func (ns *NetworkStack) handleTCPConnection(r *tcp.ForwarderRequest) {
 	id := r.ID()
 	dstPort := id.LocalPort
@@ -352,9 +374,9 @@ func (ns *NetworkStack) handleTCPConnection(r *tcp.ForwarderRequest) {
 
 	switch dstPort {
 	case 80:
-		go ns.interceptor.HandleHTTP(guestConn, dstIP, int(dstPort))
+		go ns.interceptor.HandleHTTP(&abortableGuestConn{TCPConn: guestConn, ep: ep}, dstIP, int(dstPort))
 	case 443:
-		go ns.interceptor.HandleHTTPS(guestConn, dstIP, int(dstPort))
+		go ns.interceptor.HandleHTTPS(&abortableGuestConn{TCPConn: guestConn, ep: ep}, dstIP, int(dstPort))
 	default:
 		host := fmt.Sprintf("%s:%d", dstIP, dstPort)
 		if reason := ns.policy.EndpointRefusal(dstIP, int(dstPort)); reason != "" {
