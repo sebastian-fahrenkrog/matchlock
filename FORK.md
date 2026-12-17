@@ -553,6 +553,11 @@ damit ein Echo des zurückgesetzten Werts nicht im `--record` landet.
 zurückgesetzt, zum anderen Host Platzhalter, der Wert in keinem Log; 54–116 ms pro Antwort.
 Tests: `go test ./pkg/policy -run Dynamic`.
 
+**Nachtrag (17.12.2026): jede Platzhalterart.** Sandburgs `piiMasking` legt in dieselbe
+Registry `SB_PERSON_<n>`, `SB_EMAIL_<n>`, `SB_IBAN_<n>` usw. Das Muster der Rückersetzung ist
+deshalb `SB_[A-Z]+_[0-9]+`, nicht mehr nur `SB_SECRET_…`; erkannt wird weiter in der Bastion,
+der Fork braucht dafür sonst nichts. Test: `TestDynamicRestoresEveryKindOfPlaceholder`.
+
 ## Installation
 
 ```bash

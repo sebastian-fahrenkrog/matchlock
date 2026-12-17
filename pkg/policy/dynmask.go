@@ -47,9 +47,10 @@ import (
 	"github.com/jingkaihe/matchlock/pkg/api"
 )
 
-// dynPlaceholderRE is a registry placeholder. [0-9]+ is greedy, so SB_SECRET_12
-// is read whole and never as SB_SECRET_1 followed by a "2".
-var dynPlaceholderRE = regexp.MustCompile(`SB_SECRET_[0-9]+`)
+// dynPlaceholderRE is a registry placeholder, SB_<KIND>_<n>: SB_SECRET_4 for a
+// secret, SB_PERSON_2, SB_EMAIL_1 ... for personal data (sandburg's piiMasking).
+// [0-9]+ is greedy, so SB_SECRET_12 is read whole, never as SB_SECRET_1 + "2".
+var dynPlaceholderRE = regexp.MustCompile(`SB_[A-Z]+_[0-9]+`)
 
 // dynServiceTimeout bounds one scan; the bastion's own Betterleaks run is
 // bounded at 60 s, so this leaves it room to answer with an error itself.
@@ -140,7 +141,7 @@ func (d *dynamicMasker) scans(host string) bool {
 // restore replaces every placeholder bound to host; escape encodes the value
 // for its place (query, form, JSON). Returns the text and how many it replaced.
 func (d *dynamicMasker) restore(text, host string, escape func(string) string) (string, int) {
-	if d == nil || !strings.Contains(text, "SB_SECRET_") {
+	if d == nil || !strings.Contains(text, "SB_") {
 		return text, 0
 	}
 	entries := d.registry()

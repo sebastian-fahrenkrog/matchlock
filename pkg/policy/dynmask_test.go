@@ -261,3 +261,18 @@ func TestDynamicValuesAreRedactedInTheRecording(t *testing.T) {
 	assert.Equal(t, `{"echo":"SB_SECRET_1","other":"SB_SECRET_2"}`,
 		e.Redact(`{"echo":"Hunter2xyz","other":"elsewhere99"}`))
 }
+
+func TestDynamicRestoresEveryKindOfPlaceholder(t *testing.T) {
+	e, reg := dynEngine(t, "/nonexistent")
+	writeRegistry(t, reg,
+		dynEntry{Placeholder: "SB_PERSON_3", Value: "Erika Mustermann", Sources: []string{"kunde.example"}},
+		dynEntry{Placeholder: "SB_EMAIL_1", Value: "erika@kunde.example", Sources: []string{"kunde.example"}})
+	req, _ := http.NewRequest("POST", "https://kunde.example/api", strings.NewReader(`{"q":"SB_PERSON_3 <SB_EMAIL_1>"}`))
+	req.Header.Set("Content-Type", "application/json")
+	out, err := e.OnRequest(req, "kunde.example")
+	require.NoError(t, err)
+	body, _ := io.ReadAll(out.Body)
+	var v map[string]string
+	require.NoError(t, json.Unmarshal(body, &v))
+	assert.Equal(t, "Erika Mustermann <erika@kunde.example>", v["q"])
+}
