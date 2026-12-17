@@ -311,7 +311,7 @@ type dynServiceReply struct {
 // maskResponse holds a response body from a scanned host, has the masker
 // replace every secret, and puts the result in place.
 func (d *dynamicMasker) maskResponse(resp *http.Response, host string) (*http.Response, error) {
-	if d == nil || resp == nil || !d.scans(host) || resp.Body == nil || ResponseHasNoBody(resp) {
+	if d == nil || resp == nil || !d.scans(host) || d.isAPIHost(host) || resp.Body == nil || ResponseHasNoBody(resp) {
 		return resp, nil
 	}
 	if binaryMediaType(resp.Header.Get("Content-Type")) {
@@ -373,16 +373,24 @@ func (d *dynamicMasker) maskResponse(resp *http.Response, host string) (*http.Re
 	return resp, nil
 }
 
-// ask sends one body to the masker and returns its answer.
+// ask sends one response body to the masker and returns its answer.
 func (d *dynamicMasker) ask(host string, data []byte) (*dynServiceReply, error) {
+	return d.askMode("", host, data)
+}
+
+// askMode sends one body to the masker; mode "api" is a model request (patch 13).
+func (d *dynamicMasker) askMode(mode, host string, data []byte) (*dynServiceReply, error) {
 	conn, err := net.DialTimeout("unix", d.cfg.Service, 5*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("masker not reachable: %w", err)
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(dynServiceTimeout))
-	request, err := json.Marshal(map[string]string{
-		"source": host, "data": base64.StdEncoding.EncodeToString(data)})
+	fields := map[string]string{"source": host, "data": base64.StdEncoding.EncodeToString(data)}
+	if mode != "" {
+		fields["mode"] = mode
+	}
+	request, err := json.Marshal(fields)
 	if err != nil {
 		return nil, err
 	}

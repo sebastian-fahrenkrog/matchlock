@@ -339,7 +339,7 @@ func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error
 	// A host with a body-substitution secret must send responses the proxy can
 	// read and mask: force identity encoding and drop WebSocket compression so a
 	// reflected secret can be masked on the way back (see maskSecretsInResponse).
-	if e.hostHasBodySecret(host) || e.dyn.scans(host) {
+	if e.hostHasBodySecret(host) || e.dyn.scans(host) || e.dyn.isAPIHost(host) {
 		prepareBodySecretRequest(req)
 	}
 
@@ -429,6 +429,10 @@ func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error
 	if err := e.dyn.restoreRequest(req, host); err != nil {
 		return nil, err
 	}
+	// Patch 13: a model request leaves masked.
+	if err := e.dyn.maskAPIRequest(req, host); err != nil {
+		return nil, err
+	}
 
 	return req, nil
 }
@@ -465,7 +469,12 @@ func (e *Engine) OnResponse(resp *http.Response, req *http.Request, host string)
 		return nil, err
 	}
 	// Patch 12: scan what the configured hosts send, after the static masking.
-	return e.dyn.maskResponse(resp, host)
+	resp, err = e.dyn.maskResponse(resp, host)
+	if err != nil {
+		return nil, err
+	}
+	// Patch 13: the guest's own values back into the model's answer.
+	return e.dyn.restoreAPIResponse(resp, req, host)
 }
 
 // resolveValue liefert den aktuellen Wert eines Secrets. Bei dateibasierten

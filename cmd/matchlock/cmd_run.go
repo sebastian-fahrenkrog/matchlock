@@ -136,6 +136,7 @@ func init() {
 	runCmd.Flags().String("mask-registry", "", "Registry of secrets found at runtime (patch 12): placeholders in it are restored towards their source host")
 	runCmd.Flags().String("mask-service", "", "Unix socket of the masker that scans responses from --mask-host (patch 12)")
 	runCmd.Flags().StringArray("mask-host", nil, "Host whose responses are scanned by --mask-service and masked (repeatable)")
+	runCmd.Flags().StringArray("mask-api-host", nil, "Model endpoint whose /v1/messages requests are masked by --mask-service; placeholders the guest sent are restored in the answer (repeatable)")
 	runCmd.Flags().StringArray("secret-from-file", nil, "Secret whose value is read from a file at request time (NAME=/path/to/file@host1,host2)")
 	runCmd.Flags().StringArray("secret-body-target", nil, "Allow a secret's placeholder to be replaced in the request body for a target: \"NAME=METHOD PATH-REGEX\" (e.g. \"PW=POST /auth/\"; form/json only; can be repeated)")
 	runCmd.Flags().String("audit-db", "", "Record every outbound request into this SQLite file (method, host, url, status, bytes, duration, blocked)")

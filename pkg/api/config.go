@@ -140,6 +140,11 @@ type DynamicMasking struct {
 	Service string `json:"service"`
 	// Hosts whose responses are scanned (exact names or path.Match globs).
 	Hosts []string `json:"hosts"`
+	// APIHosts are model endpoints (sandburg's apiMasking): the body of a
+	// request to their /v1/messages is masked by the service before it leaves
+	// ({"mode": "api", ...}), and placeholders of values the guest itself sent
+	// (source DynamicMaskGuestSource) are restored in the model's answer.
+	APIHosts []string `json:"api_hosts,omitempty"`
 	// Limit is the most bytes held for one scan; a larger text response is
 	// refused. 0 means DefaultDynamicMaskLimit.
 	Limit int64 `json:"limit,omitempty"`
@@ -147,6 +152,15 @@ type DynamicMasking struct {
 
 // DefaultDynamicMaskLimit matches the bastion's output limit.
 const DefaultDynamicMaskLimit = 16 << 20
+
+// DynamicMaskAPILimit is the largest model request held to be masked: the
+// Messages API's own request limit (32 MB).
+const DynamicMaskAPILimit = 32 << 20
+
+// DynamicMaskGuestSource is the registry source of a value the guest sent to a
+// model endpoint. Only such placeholders are restored in the model's answer:
+// the guest held those values already; one found on a host stays a placeholder.
+const DynamicMaskGuestSource = "(vm)"
 
 // Validate refuses a DynamicMasking that would silently mask nothing.
 func (d *DynamicMasking) Validate() error {
@@ -156,8 +170,8 @@ func (d *DynamicMasking) Validate() error {
 	if d.Registry == "" || d.Service == "" {
 		return errx.With(ErrInvalidConfig, ": dynamic masking needs a registry and a service socket")
 	}
-	if len(d.Hosts) == 0 {
-		return errx.With(ErrInvalidConfig, ": dynamic masking needs at least one host to scan")
+	if len(d.Hosts) == 0 && len(d.APIHosts) == 0 {
+		return errx.With(ErrInvalidConfig, ": dynamic masking needs at least one host to scan or model endpoint to mask")
 	}
 	return nil
 }

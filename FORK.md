@@ -558,6 +558,22 @@ Registry `SB_PERSON_<n>`, `SB_EMAIL_<n>`, `SB_IBAN_<n>` usw. Das Muster der Rüc
 deshalb `SB_[A-Z]+_[0-9]+`, nicht mehr nur `SB_SECRET_…`; erkannt wird weiter in der Bastion,
 der Fork braucht dafür sonst nichts. Test: `TestDynamicRestoresEveryKindOfPlaceholder`.
 
+## Patch 13: Modellanfragen maskiert (`--mask-api-host`)
+
+**Warum.** Patch 12 hält fern, was Kundenhosts antworten. Sandburgs `apiMasking` braucht die
+Gegenrichtung: Was der Agent im Projekt liest, soll das Modell nur als Platzhalter sehen.
+
+**Was.** `--mask-api-host HOST` (wiederholbar, Glob). Ein `POST …/v1/messages` (auch
+`count_tokens`, auch hinter Gateway-Präfix) an diesen Host wird ganz gehalten (bis 32 MiB, das
+Limit der Messages API) und mit `{"mode": "api", …}` an `--mask-service` geschickt; gesendet
+wird, was zurückkommt. Scheitert der Scan, geht die Anfrage nicht raus. In der Antwort setzt
+der Fork die Platzhalter der Registry-Einträge mit Quelle `(vm)` (`api.DynamicMaskGuestSource`)
+zurück: im SSE-Strom je `text_delta`/`input_json_delta` (JSON-escaped), wobei ein möglicher
+angefangener Platzhalter bis zum nächsten Delta oder `content_block_stop` zurückgehalten wird;
+in einer JSON-Antwort in `text` und `tool_use.input`. Thinking-Blöcke bleiben unberührt
+(signiert). Eine unlesbare Antwort geht unverändert durch: Zurücksetzen ist Komfort, der Schutz
+ist die Anfrageseite. Tests: `pkg/policy/dynapi_test.go`.
+
 ## Installation
 
 ```bash

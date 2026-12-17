@@ -61,6 +61,7 @@ func init() {
 	f.String("mask-registry", "", "Registry of secrets found at runtime (patch 12)")
 	f.String("mask-service", "", "Unix socket of the masker that scans responses from --mask-host (patch 12)")
 	f.StringArray("mask-host", nil, "Host whose responses are scanned and masked (repeatable)")
+	f.StringArray("mask-api-host", nil, "Model endpoint whose /v1/messages requests are masked by --mask-service; placeholders the guest sent are restored in the answer (repeatable)")
 	f.StringSlice("host-address", nil, "Further addresses the resolved-IP guard treats as the host's own (repeatable)")
 	f.String("audit-db", "", "Record every outbound request into this SQLite file")
 	f.String("record", "", "Record full exchanges as JSONL")
