@@ -82,18 +82,33 @@ func (i *HTTPInterceptor) HandleHTTP(guestConn net.Conn, dstIP string, dstPort i
 
 		targetHost := net.JoinHostPort(host, fmt.Sprintf("%d", dstPort))
 
+		// A host routed through an upstream proxy (patch 14) is reached by a
+		// CONNECT tunnel; the pool keeps tunnelled and direct connections apart.
+		route := i.policy.UpstreamRoute(hostOnly)
+		poolKey := upstreamPoolKey(route, targetHost)
+
 		// Try to reuse an existing upstream connection from the pool.
-		pc := i.connPool.get(targetHost)
+		pc := i.connPool.get(poolKey)
 		if pc == nil {
-			dialAddr, err := i.policy.DialAddress(context.Background(), hostOnly, dstPort)
-			if err != nil {
-				i.refuseResolved(guestConn, exchange, modifiedReq, host, err)
-				return
-			}
-			realConn, err := dialTimeout("tcp", dialAddr, 30*time.Second)
-			if err != nil {
-				writeHTTPError(guestConn, http.StatusBadGateway, "Failed to connect")
-				return
+			var realConn net.Conn
+			if route != nil {
+				realConn, err = dialViaProxy(route, net.JoinHostPort(hostOnly, fmt.Sprintf("%d", dstPort)), upstreamDialTimeout)
+				if err != nil {
+					i.emitUpstreamFailure(modifiedReq, host, err)
+					writeHTTPError(guestConn, http.StatusBadGateway, "Failed to connect: "+err.Error())
+					return
+				}
+			} else {
+				dialAddr, err := i.policy.DialAddress(context.Background(), hostOnly, dstPort)
+				if err != nil {
+					i.refuseResolved(guestConn, exchange, modifiedReq, host, err)
+					return
+				}
+				realConn, err = dialTimeout("tcp", dialAddr, upstreamDialTimeout)
+				if err != nil {
+					writeHTTPError(guestConn, http.StatusBadGateway, "Failed to connect")
+					return
+				}
 			}
 			pc = &pooledConn{
 				conn:   realConn,
@@ -161,7 +176,7 @@ func (i *HTTPInterceptor) HandleHTTP(guestConn net.Conn, dstIP string, dstPort i
 		if modifiedReq.Close || modifiedResp.Close {
 			pc.conn.Close()
 		} else {
-			i.connPool.put(targetHost, pc)
+			i.connPool.put(poolKey, pc)
 		}
 
 		if modifiedReq.Close || modifiedResp.Close {
@@ -197,22 +212,8 @@ func (i *HTTPInterceptor) HandleHTTPS(guestConn net.Conn, dstIP string, dstPort 
 		return
 	}
 
-	dialAddr, err := i.policy.DialAddress(context.Background(), serverName, dstPort)
-	if err != nil {
-		if errors.Is(err, policy.ErrResolvedAddressDenied) {
-			i.emitBlockedEvent(nil, serverName, err.Error())
-			i.writeRecord(audit.Blocked(&audit.Exchange{Host: serverName}, err.Error()))
-			answerBlockedTLS(tlsConn, serverName, err.Error())
-		}
-		return
-	}
-
-	// Dial the checked address; the certificate is still verified against
-	// the name the guest asked for.
-	realConn, err := tls.DialWithDialer(newDialer(30*time.Second), "tcp", dialAddr, &tls.Config{
-		ServerName: serverName,
-	})
-	if err != nil {
+	realConn, ok := i.dialTLSUpstream(tlsConn, serverName, dstPort)
+	if !ok {
 		return
 	}
 	defer realConn.Close()

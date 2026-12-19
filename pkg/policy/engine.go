@@ -48,6 +48,10 @@ type Engine struct {
 
 	// dyn is patch 12 (secrets found at runtime); nil when not configured.
 	dyn *dynamicMasker
+
+	// upstream are the routes through upstream proxies (patch 14); fixed
+	// after NewEngine, so read without e.mu.
+	upstream []*UpstreamRoute
 }
 
 // cachedSecret vermeidet, bei jedem Request die Platte anzufassen; die Datei
@@ -73,6 +77,7 @@ func NewEngine(config *api.NetworkConfig) *Engine {
 		fileCache:    make(map[string]cachedSecret),
 		maskMatchers: make(map[string]*secretMatcher),
 		dyn:          newDynamicMasker(config.DynamicMasking),
+		upstream:     compileUpstreamRoutes(config.UpstreamProxies),
 	}
 
 	e.configErr = duplicatePlaceholderError(config.Secrets)

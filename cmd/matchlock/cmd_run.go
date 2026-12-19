@@ -59,6 +59,10 @@ Secrets (--secret):
 	    --secret-file /path/to/secrets.json  Load full secret definitions from JSON
 	    --secret-from-file NAME=/path@hosts  Read the value per request (rotating credentials)
 
+Upstream proxy (the guest notices nothing):
+	    --upstream-proxy http://proxy:80@host1,*.host2   Tunnel the proxy's own connections for these hosts via CONNECT
+	    --upstream-proxy-auth-file proxy:80=/path         user:password for it, read on the host only
+
 Request audit:
 	    --audit-db /path/to/audit.db   Record every outbound request into SQLite
 	    --record /path/to/requests.jsonl  Full exchanges (headers, bodies) for filtering and replay
@@ -137,6 +141,7 @@ func init() {
 	runCmd.Flags().String("mask-service", "", "Unix socket of the masker that scans responses from --mask-host (patch 12)")
 	runCmd.Flags().StringArray("mask-host", nil, "Host whose responses are scanned by --mask-service and masked (repeatable)")
 	runCmd.Flags().StringArray("mask-api-host", nil, "Model endpoint whose /v1/messages requests are masked by --mask-service; placeholders the guest sent are restored in the answer (repeatable)")
+	addUpstreamProxyFlags(runCmd.Flags())
 	runCmd.Flags().StringArray("secret-from-file", nil, "Secret whose value is read from a file at request time (NAME=/path/to/file@host1,host2)")
 	runCmd.Flags().StringArray("secret-body-target", nil, "Allow a secret's placeholder to be replaced in the request body for a target: \"NAME=METHOD PATH-REGEX\" (e.g. \"PW=POST /auth/\"; form/json only; can be repeated)")
 	runCmd.Flags().String("audit-db", "", "Record every outbound request into this SQLite file (method, host, url, status, bytes, duration, blocked)")
@@ -242,6 +247,10 @@ func runRun(cmd *cobra.Command, args []string) error {
 	dnsAllowlist, _ := cmd.Flags().GetBool("dns-allowlist")
 	denyRequests, _ := cmd.Flags().GetStringArray("deny-request")
 	dynamicMasking := dynamicMaskingFromFlags(cmd.Flags())
+	upstreamProxies, err := upstreamProxiesFromFlags(cmd.Flags())
+	if err != nil {
+		return err
+	}
 	secretFromFiles, _ := cmd.Flags().GetStringArray("secret-from-file")
 	secretBodyTargets, _ := cmd.Flags().GetStringArray("secret-body-target")
 	auditDB, _ := cmd.Flags().GetString("audit-db")
@@ -439,6 +448,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 			DNSAllowlist:     dnsAllowlist,
 			DenyRequests:     denyRequests,
 			DynamicMasking:   dynamicMasking,
+			UpstreamProxies:  upstreamProxies,
 			RecordPath:       recordPath,
 			NoNetwork:        noNetwork,
 			Intercept:        networkIntercept,

@@ -574,6 +574,73 @@ in einer JSON-Antwort in `text` und `tool_use.input`. Thinking-Blöcke bleiben u
 (signiert). Eine unlesbare Antwort geht unverändert durch: Zurücksetzen ist Komfort, der Schutz
 ist die Anfrageseite. Tests: `pkg/policy/dynapi_test.go`.
 
+## Patch 14: Upstream-Proxy im Gate (`--upstream-proxy`)
+
+**Warum.** Die Läufe im youtube-Projekt sollen YouTube über Webshare (rotierende
+Wohnadressen) erreichen, nicht über die Adresse des Hosts. Bisher ging das nur,
+indem der Gast selbst einen Proxy mit Passwort bekam (`passEnv` `WL_PROXY_URL`). Damit lag das
+Passwort in der VM, und der `CONNECT` des Gasts an `p.webshare.io:80` landete im MITM
+(`HandleHTTP`), der `req.Host` als Ziel nahm und es auf Port 80 wählte: YouTube antwortete 405.
+
+**Was.** Das Gate selbst geht für benannte Hosts über den Proxy. Der Gast merkt nichts: keine
+Proxy-Variable, kein Passwort, seine Verbindung endet wie immer im MITM. Allowlist,
+Deny-Regeln, Secret-Ersetzung, Maskierung und Audit laufen unverändert; nur das Wählen zum Ziel
+ändert sich: statt TCP zum Ziel `CONNECT host:port` an den Proxy mit
+`Proxy-Authorization: Basic …`, dann wie gehabt TLS zum Ziel (Zertifikat gegen den Namen
+geprüft) bzw. Klartext-HTTP im Tunnel. Für HTTP ebenfalls `CONNECT` statt absoluter
+Request-Form: so landet der Proxy-Header nie in einem Request, den das Ziel sieht. WebSocket
+läuft über dieselbe Verbindung und damit mit durch den Tunnel.
+
+```bash
+matchlock run \
+    --allow-host youtube.com --allow-host "*.youtube.com" ... \
+    --upstream-proxy "http://p.webshare.io:80@youtube.com,*.youtube.com,*.googlevideo.com,*.ytimg.com,youtubei.googleapis.com" \
+    --upstream-proxy-auth-file p.webshare.io:80=/pfad/webshare-proxy \
+    ...
+```
+
+- `--upstream-proxy URL@host1,host2` (StringArray wie `--secret-from-file`, sonst zerlegt
+  cobra die Hostliste). Nur `http://`; Port 80, wenn keiner angegeben ist. Hosts sind exakte
+  Namen oder Globs wie bei `--allow-host`; `*.youtube.com` trifft `youtube.com` nicht, das
+  steht deshalb eigens da.
+- `--upstream-proxy-auth-file PROXYHOST:PORT=/pfad`: Datei mit einer Zeile `user:password`.
+  Sie wird beim Start geprüft (fehlt, leer, ohne `:` → Abbruch mit `invalid configuration`,
+  ohne den Inhalt zu nennen) und bei jedem neuen Proxy-Tunnel neu gelesen; ist sie kurz
+  unlesbar, gilt der letzte gute Wert (wie Patch 2).
+- Zugangsdaten in der URL (`http://user:pw@…`) werden abgelehnt: sie stünden in argv, im
+  `ps`, im Log. Ein Host, der über zwei Proxys liefe, ebenso.
+- **Die Route erweitert nie die Allowlist.** Ein gerouteter Host, den die Allowlist nicht
+  zulässt, bekommt das gewohnte 403; der Proxy wird gar nicht erst angesprochen. Der
+  Proxy-Host selbst steht **nicht** in der Allowlist des Gasts: das Gate wählt ihn als eigene
+  Verbindung (unter Linux markiert wie jede Gate-Verbindung).
+- **Kein `DialAddress` für geroutete Hosts.** Aufgelöst wird beim Proxy, nicht auf dem Host;
+  der Resolved-IP-Guard (Patch 6/11) schützt die Adressen des Hosts, die ein entfernter Proxy
+  ohnehin nicht erreicht.
+- **Verbindungspool nach Route getrennt.** Schlüssel ist `via <proxy> <ziel:port>`; ein
+  Tunnel wird nie für einen direkt zu wählenden Host wiederverwendet und umgekehrt.
+- **Fehler sind sichtbar.** Lehnt der Proxy den `CONNECT` ab (407 bei falschem Passwort),
+  bekommt der Gast `502` mit Proxy-Adresse und Statuszeile (bei HTTPS nach dem Lesen des
+  ersten Requests, wie Patch 5), und im Audit steht ein Eintrag mit Status 502 und dem Grund
+  in `block_reason`, `blocked = 0` (ein Netzfehler, keine Sperre). Header und Passwort stehen
+  in keiner Meldung.
+
+Gemessen am 19.12.2026 vom Mac aus mit dem Interceptor gegen Webshare (`ipv4.webshare.io`):
+direkt die eigene Adresse, über die Route bei jedem Tunnel eine andere Wohnadresse (12 von 12).
+Ein früherer Versuch lieferte einmal nach `200` keinen TLS-Handshake (`first record does not
+look like a TLS handshake`): ein schlechter Ausgangsknoten des rotierenden Pools, der Gast sieht
+dann `502`; der nächste Tunnel geht über einen anderen Knoten.
+
+| Datei | Änderung |
+|---|---|
+| `pkg/api/upstream_proxy.go` | `UpstreamProxy`, `ParseUpstreamProxies`, `ValidateUpstreamProxies`, `ReadProxyAuthFile` |
+| `pkg/api/config.go` | `NetworkConfig.UpstreamProxies`, Prüfung in `Validate` (auch gegen `no_network`) |
+| `pkg/policy/upstream.go` | `UpstreamRoute`, `Engine.UpstreamRoute(host)`, `ProxyAuthorization` (Datei neu lesen, letzter guter Wert) |
+| `pkg/net/upstream.go` | `dialViaProxy` (`CONNECT`), `dialTLSViaProxy`, `dialTLSUpstream`, Pool-Schlüssel, 502 und Audit bei Ablehnung |
+| `pkg/net/http.go` | `HandleHTTP`/`HandleHTTPS` wählen über die Route |
+| `pkg/sandbox/sandbox_darwin.go`, `sandbox_linux.go` | Upstream-Proxys schalten die Interception ein |
+| `cmd/matchlock/upstream_flags.go`, `cmd_run.go`, `cmd_gate.go` | Flags für `run` und `gate` |
+| `pkg/net/upstream_test.go`, `pkg/policy/upstream_test.go`, `pkg/api/upstream_proxy_test.go` | Tunnel für HTTP/HTTPS/WebSocket, Header nur zum Proxy, Pool-Trennung, direkter Host unberührt, Allowlist entscheidet, 407 → 502 ohne Passwort, Wildcards, Rotation, Ablehnungen beim Parsen |
+
 ## Installation
 
 ```bash

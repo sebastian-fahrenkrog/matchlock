@@ -125,6 +125,9 @@ type NetworkConfig struct {
 	// secretMasking): responses from Hosts are scanned by an external masker
 	// and placeholders from its registry are restored towards their source host.
 	DynamicMasking *DynamicMasking `json:"dynamic_masking,omitempty"`
+	// UpstreamProxies route the proxy's own connections for some hosts through
+	// an HTTP proxy (patch 14); the guest notices nothing.
+	UpstreamProxies []UpstreamProxy `json:"upstream_proxies,omitempty"`
 }
 
 // DynamicMasking configures patch 12. The masker (sandburg's bastion) owns
@@ -317,6 +320,9 @@ func (n *NetworkConfig) Validate() error {
 	if err := n.DynamicMasking.Validate(); err != nil {
 		return err
 	}
+	if err := ValidateUpstreamProxies(n.UpstreamProxies); err != nil {
+		return err
+	}
 	if !n.NoNetwork {
 		return nil
 	}
@@ -331,6 +337,9 @@ func (n *NetworkConfig) Validate() error {
 	}
 	if n.Interception != nil {
 		return errx.With(ErrInvalidConfig, ": network.no_network cannot be combined with network.interception")
+	}
+	if len(n.UpstreamProxies) > 0 {
+		return errx.With(ErrInvalidConfig, ": network.no_network cannot be combined with network.upstream_proxies")
 	}
 	return nil
 }
