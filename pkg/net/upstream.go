@@ -67,7 +67,7 @@ func dialViaProxy(route *policy.UpstreamRoute, target string, timeout time.Durat
 	// The body of a refusal is not needed; a 200 has none to read.
 	if resp.StatusCode != http.StatusOK {
 		conn.Close()
-		return nil, fmt.Errorf("upstream proxy %s refused CONNECT %s: %s", route.Proxy, target, resp.Status)
+		return nil, &connectRefusedError{proxy: route.Proxy, target: target, status: resp.Status}
 	}
 	conn.SetDeadline(time.Time{})
 
@@ -77,6 +77,27 @@ func dialViaProxy(route *policy.UpstreamRoute, target string, timeout time.Durat
 		return &bufferedConn{Conn: conn, r: br}, nil
 	}
 	return conn, nil
+}
+
+// connectRefusedError is a CONNECT the upstream proxy answered with anything
+// but 200.
+type connectRefusedError struct {
+	proxy, target, status string
+}
+
+func (e *connectRefusedError) Error() string {
+	return fmt.Sprintf("upstream proxy %s refused CONNECT %s: %s", e.proxy, e.target, e.status)
+}
+
+// guestUpstreamReason is what the guest learns about a failed upstream route:
+// the proxy's status line at most, never the proxy's address -- the VM is not
+// told a proxy exists (patch 14). The audit keeps the full error.
+func guestUpstreamReason(err error) string {
+	var refused *connectRefusedError
+	if errors.As(err, &refused) {
+		return "Failed to connect: upstream refused: " + refused.status
+	}
+	return "Failed to connect"
 }
 
 // dialTLSViaProxy opens TLS to serverName through the route's proxy. The
@@ -185,5 +206,5 @@ func answerUpstreamErrorTLS(tlsConn *tls.Conn, err error) {
 	if _, rerr := http.ReadRequest(bufio.NewReader(tlsConn)); rerr != nil {
 		return
 	}
-	writeHTTPError(tlsConn, http.StatusBadGateway, "Failed to connect: "+err.Error())
+	writeHTTPError(tlsConn, http.StatusBadGateway, guestUpstreamReason(err))
 }

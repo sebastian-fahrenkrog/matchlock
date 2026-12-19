@@ -212,7 +212,9 @@ func TestUpstreamProxy_RefusedConnectIs502WithoutCredential(t *testing.T) {
 	assert.Equal(t, http.StatusBadGateway, resp.StatusCode)
 	assert.Contains(t, string(body), "407")
 	assert.NotContains(t, string(body), testProxyPass)
+	assert.NotContains(t, string(body), proxy.addr, "the guest is not told the proxy")
 	ev := <-events
+	assert.Contains(t, ev.Network.BlockReason, proxy.addr, "the audit names the proxy")
 	assert.False(t, ev.Network.Blocked)
 	assert.Equal(t, http.StatusBadGateway, ev.Network.StatusCode)
 	assert.Contains(t, ev.Network.BlockReason, "407")
@@ -300,6 +302,7 @@ func TestUpstreamProxy_HTTPSRefusedAnswers502(t *testing.T) {
 	assert.Equal(t, http.StatusBadGateway, resp.StatusCode)
 	assert.Contains(t, string(body), "407")
 	assert.NotContains(t, string(body), testProxyPass)
+	assert.NotContains(t, string(body), proxy.addr, "the guest is not told the proxy")
 	assert.Equal(t, "example.com:443", (<-proxy.seen).target)
 }
 

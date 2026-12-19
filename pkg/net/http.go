@@ -95,7 +95,7 @@ func (i *HTTPInterceptor) HandleHTTP(guestConn net.Conn, dstIP string, dstPort i
 				realConn, err = dialViaProxy(route, net.JoinHostPort(hostOnly, fmt.Sprintf("%d", dstPort)), upstreamDialTimeout)
 				if err != nil {
 					i.emitUpstreamFailure(modifiedReq, host, err)
-					writeHTTPError(guestConn, http.StatusBadGateway, "Failed to connect: "+err.Error())
+					writeHTTPError(guestConn, http.StatusBadGateway, guestUpstreamReason(err))
 					return
 				}
 			} else {

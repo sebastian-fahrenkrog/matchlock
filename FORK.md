@@ -619,8 +619,8 @@ matchlock run \
 - **Verbindungspool nach Route getrennt.** Schlüssel ist `via <proxy> <ziel:port>`; ein
   Tunnel wird nie für einen direkt zu wählenden Host wiederverwendet und umgekehrt.
 - **Fehler sind sichtbar.** Lehnt der Proxy den `CONNECT` ab (407 bei falschem Passwort),
-  bekommt der Gast `502` mit Proxy-Adresse und Statuszeile (bei HTTPS nach dem Lesen des
-  ersten Requests, wie Patch 5), und im Audit steht ein Eintrag mit Status 502 und dem Grund
+  bekommt der Gast `502` mit der Statuszeile, aber ohne Proxy-Adresse (bei HTTPS nach dem
+  Lesen des ersten Requests, wie Patch 5), und im Audit steht ein Eintrag mit Status 502 und dem vollen Grund (mit Proxy)
   in `block_reason`, `blocked = 0` (ein Netzfehler, keine Sperre). Header und Passwort stehen
   in keiner Meldung.
 
