@@ -156,25 +156,25 @@ func TestUpstreamProxy_PoolKeepsRoutesApart(t *testing.T) {
 	engine := proxiedEngine(t, proxy.addr, []string{"www.example.test"}, "www.example.test")
 	i := NewHTTPInterceptor(engine, nil, nil)
 
+	route := engine.UpstreamRoute("www.example.test")
+	require.NotNil(t, route)
+	routeKey := upstreamPoolKey(route, "www.example.test:80")
+	assert.NotEqual(t, upstreamPoolKey(nil, "www.example.test:80"), routeKey)
+
 	for n := 0; n < 2; n++ {
 		resp := guestHTTP(t, i, "www.example.test")
 		io.ReadAll(resp.Body)
 		resp.Body.Close()
 		require.Equal(t, http.StatusOK, resp.StatusCode)
+		// The tunnel goes back to the pool after the answer is written, which
+		// can be a moment after the guest has read it. Peek without taking it.
+		require.Eventually(t, func() bool { return i.connPool.has(routeKey) },
+			2*time.Second, 10*time.Millisecond, "the tunnel is pooled under its route")
 	}
 	// The second request reused the pooled tunnel: one CONNECT, one connection.
 	assert.Len(t, proxy.seen, 1)
 	assert.Equal(t, int32(1), proxy.conns.Load())
-	assert.Nil(t, i.connPool.get("www.example.test:80"), "a tunnel is never pooled under the direct key")
-
-	route := engine.UpstreamRoute("www.example.test")
-	require.NotNil(t, route)
-	assert.NotEqual(t, upstreamPoolKey(nil, "www.example.test:80"), upstreamPoolKey(route, "www.example.test:80"))
-	// The tunnel goes back to the pool after the answer is written, which can
-	// be a moment after the guest has read it.
-	assert.Eventually(t, func() bool {
-		return i.connPool.get(upstreamPoolKey(route, "www.example.test:80")) != nil
-	}, 2*time.Second, 10*time.Millisecond, "the tunnel is pooled under its route")
+	assert.False(t, i.connPool.has("www.example.test:80"), "a tunnel is never pooled under the direct key")
 }
 
 func TestUpstreamProxy_DirectHostDoesNotTouchProxy(t *testing.T) {
@@ -333,4 +333,12 @@ func TestUpstreamProxy_WebSocketThroughTunnel(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "ping", string(echoed))
 	assert.Equal(t, "ws.example.test:80", (<-proxy.seen).target)
+}
+
+// has reports whether the pool holds an idle connection for key, without
+// taking it out (test helper).
+func (p *upstreamConnPool) has(key string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.conns[key]) > 0
 }
