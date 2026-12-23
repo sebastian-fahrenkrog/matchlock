@@ -341,10 +341,10 @@ func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error
 		return nil, err
 	}
 
-	// A host with a body-substitution secret must send responses the proxy can
+	// A host that gets a secret must send responses the proxy can
 	// read and mask: force identity encoding and drop WebSocket compression so a
 	// reflected secret can be masked on the way back (see maskSecretsInResponse).
-	if e.hostHasBodySecret(host) || e.dyn.scans(host) || e.dyn.isAPIHost(host) {
+	if e.responseMatcher(host) != nil || e.dyn.scans(host) || e.dyn.isAPIHost(host) {
 		prepareBodySecretRequest(req)
 	}
 

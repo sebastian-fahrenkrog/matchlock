@@ -159,8 +159,9 @@ A request body is handed to the remote server's application layer, which may log
 it or echo it back in a response. Replacing a placeholder with the real secret in
 every body would therefore risk the real value coming straight back into the VM
 in a response — the one thing the sandbox exists to prevent. So the body is left
-untouched unless a secret opts in, and opting in also turns on **response masking**
-(below) so a reflected value is caught on the way back.
+untouched unless a secret opts in. Either way **response masking** (below) catches a
+reflected value on the way back; it covers every secret, also one that only goes into
+headers or the query.
 
 ### Body replacement (opt-in, for login forms)
 
@@ -217,6 +218,10 @@ Configure it with:
 - Go SDK: `AddSecretWithBodyReplacement("GUESTOO_PW", value, []string{"POST /auth"}, "app.guestoo.de")`.
 
 ### Response masking
+
+It applies to every host that a secret names, whether or not the secret has
+`replace_in_body`. A value shorter than 8 bytes is not masked: it would match
+unrelated text.
 
 For every response from a host that has a body-replacement secret (not just the
 login response), the real value is replaced with the placeholder before the

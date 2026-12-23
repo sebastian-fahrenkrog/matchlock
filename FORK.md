@@ -670,6 +670,21 @@ ein Mountpunkt ist oder einen enthält, lässt sich nicht umbenennen, ersetzen o
 **Folge.** Links nach draußen gehen im Gast nicht mehr. Was er braucht, bekommt einen eigenen
 Mount. Tests: `pkg/vfs/confine_test.go`.
 
+## Patch 16: Antworten für jedes Secret maskiert (`pkg/policy/bodysecret.go`)
+
+**Warum.** Maskiert wurden Antworten nur für Secrets mit `replace_in_body`. Ein Token in Header oder
+Query kommt aber genauso zurück, wenn der Server ihn spiegelt, etwa auf einer Fehlerseite mit der
+URL. Gemessen am 23.12.2026 mit einem erfundenen Token gegen `postman-echo.com`: Der echte Wert stand
+in der VM.
+
+**Was.** `responseMatcher` nimmt jedes Secret, dessen Hosts passen. Diese Hosts bekommen damit
+`Accept-Encoding: identity`, ihre Antworten und WebSocket-Frames laufen durch dieselbe Maskierung wie bisher
+schon bei `replace_in_body` (streamend, SSE ohne Verzögerung, rund 400 MB/s). `x-gzip` wird wie `gzip` gelesen.
+
+**Grenze.** Werte unter 8 Zeichen bleiben sichtbar. Antwortet ein solcher Host trotz `identity` mit `br`
+oder `zstd`, wird die Antwort verweigert. Über 1 MiB verliert eine Antwort ihr `Content-Length`. Was
+Maskierung grundsätzlich nicht erkennt, steht in `docs/network-interception.md`. Tests: `pkg/policy/reflect_test.go`.
+
 ## Installation
 
 ```bash

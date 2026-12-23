@@ -514,7 +514,7 @@ func (i *HTTPInterceptor) tunnelWebSocket(guestConn net.Conn, guestReader *bufio
 	// emits a second entry carrying the per-direction byte counts.
 	i.emitWebSocketEvent(req, host, secure, 0, 0, time.Since(start))
 
-	// A body-secret host could reflect the real secret in a server->guest
+	// A host that gets a secret could reflect the real secret in a server->guest
 	// frame. OnResponse never runs on a tunnel, so mask that direction here,
 	// frame by frame (a masked payload changes length, so the frame headers are
 	// rewritten); WebSocket compression was stripped on the upgrade, so frames

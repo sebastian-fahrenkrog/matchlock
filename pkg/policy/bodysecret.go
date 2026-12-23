@@ -68,18 +68,7 @@ func (e *Engine) bodyTargetMatches(name string, req *http.Request) bool {
 	return false
 }
 
-// hostHasBodySecret reports whether any secret with ReplaceInBody targets is
-// allowed for host. The caller holds e.mu.
-func (e *Engine) hostHasBodySecret(host string) bool {
-	for name := range e.bodyTargets {
-		if e.isSecretAllowedForHost(name, host) {
-			return true
-		}
-	}
-	return false
-}
-
-// prepareBodySecretRequest makes a request to a body-secret host answerable in a
+// prepareBodySecretRequest makes a request to a host with a secret answerable in a
 // form the proxy can mask: identity content coding (so a reflected secret is not
 // hidden inside gzip/br) and no WebSocket compression (so post-upgrade frames
 // stay cleartext). Both are the "safe side" called for in the task.
@@ -340,14 +329,16 @@ func ResponseHasNoBody(resp *http.Response) bool {
 // grow with its size.
 const maxBufferedMaskBody = 1 << 20
 
-// responseMatcher returns the matcher over every body-secret whose hosts admit
-// this response's host, or nil when there is none. All of a host's secrets go
+// responseMatcher returns the matcher over every secret whose hosts admit this
+// response's host, or nil when there is none. Not only those with ReplaceInBody:
+// a value put into a header or the query comes back just as well, in an error
+// page that shows the URL for one (patch 16). All of a host's secrets go
 // into ONE automaton, in name order: masking them one after the other would
 // let a secret that is a prefix of another be replaced first and leave the
 // rest of the longer one standing. The caller holds e.mu.
 func (e *Engine) responseMatcher(host string) *secretMatcher {
-	names := make([]string, 0, len(e.bodyTargets))
-	for name := range e.bodyTargets {
+	names := make([]string, 0, len(e.config.Secrets))
+	for name := range e.config.Secrets {
 		if e.isSecretAllowedForHost(name, host) {
 			names = append(names, name)
 		}
@@ -361,8 +352,9 @@ func (e *Engine) responseMatcher(host string) *secretMatcher {
 			continue
 		}
 		value := e.resolveValue(name, secret)
-		// Too short to mask safely (OnRequest also refuses to send such a value,
-		// so there is nothing to reflect): skip rather than corrupt responses.
+		// Too short to mask safely: skip rather than corrupt responses. OnRequest
+		// refuses to put such a value into a body; in a header or the query it is
+		// sent, and a reflection of it stays visible.
 		if len(value) < api.MinBodySecretValueLen {
 			continue
 		}
@@ -376,7 +368,7 @@ func (e *Engine) responseMatcher(host string) *secretMatcher {
 
 // ResponseStreamMasker returns a wrapper that masks reflected secret values
 // from host with their placeholders in a plain byte stream, or nil when host
-// has no body-secret. This is a public entry point and takes e.mu itself.
+// has no secret to mask. This is a public entry point and takes e.mu itself.
 func (e *Engine) ResponseStreamMasker(host string) func(io.Reader) io.Reader {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -391,7 +383,7 @@ func (e *Engine) ResponseStreamMasker(host string) func(io.Reader) io.Reader {
 }
 
 // WebSocketFrameMasker returns a wrapper for the server->guest half of a
-// WebSocket tunnel to host, or nil when host has no body-secret. The tunnel
+// WebSocket tunnel to host, or nil when host has no secret to mask. The tunnel
 // bypasses OnResponse, so this is where a reflected secret is masked there. It
 // parses the frames and rewrites their lengths (see wsMaskingReader); masking
 // the raw byte stream would change a payload without changing its length
@@ -412,8 +404,7 @@ func (e *Engine) WebSocketFrameMasker(host string) func(io.Reader) io.Reader {
 
 // maskSecretsInResponse replaces any reflected real secret value with its
 // placeholder in response headers, body and trailers, before the response
-// reaches the VM. It applies to every response from a body-secret's hosts, not
-// just the login response. The caller holds e.mu.
+// reaches the VM. It applies to every response from a secret's hosts. The caller holds e.mu.
 func (e *Engine) maskSecretsInResponse(resp *http.Response, host string) (*http.Response, error) {
 	if resp == nil {
 		return resp, nil
@@ -442,7 +433,7 @@ func (e *Engine) maskSecretsInResponse(resp *http.Response, host string) (*http.
 	var src io.Reader = resp.Body
 	switch enc {
 	case "", "identity":
-	case "gzip":
+	case "gzip", "x-gzip":
 		gz, err := gzip.NewReader(resp.Body)
 		if err != nil {
 			return nil, errx.Wrap(api.ErrResponseMask, err)
@@ -467,7 +458,7 @@ func (e *Engine) maskSecretsInResponse(resp *http.Response, host string) (*http.
 	// keeps flowing and nothing unbounded is held in memory; mask on the fly
 	// with the boundary-safe reader. Trailers are masked once the body is
 	// drained (their values are only populated then).
-	stream := enc == "gzip" || chunked || resp.ContentLength < 0 || resp.ContentLength > maxBufferedMaskBody ||
+	stream := len(closers) > 1 || chunked || resp.ContentLength < 0 || resp.ContentLength > maxBufferedMaskBody ||
 		isSSEContentType(resp.Header.Get("Content-Type"))
 	if !stream {
 		// One byte past the cap tells a body that fits from one that does not
