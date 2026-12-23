@@ -137,6 +137,7 @@ func init() {
 	runCmd.Flags().Bool("guard-resolved-ips", false, "Resolve allowed hostnames in the proxy and refuse loopback, link-local, metadata and this host's own addresses unless allowed as a literal")
 	runCmd.Flags().Bool("dns-allowlist", false, "Answer guest DNS queries only for names matching --allow-host and refuse the rest")
 	runCmd.Flags().StringArray("deny-request", nil, "Refuse a request on an allowed host before any secret is put in: \"METHOD HOST PATH-REGEX\" (METHOD * for any, !GET,HEAD for all but those; can be repeated)")
+	addAllowRequestFlag(runCmd.Flags())
 	runCmd.Flags().String("mask-registry", "", "Registry of secrets found at runtime (patch 12): placeholders in it are restored towards their source host")
 	runCmd.Flags().String("mask-service", "", "Unix socket of the masker that scans responses from --mask-host (patch 12)")
 	runCmd.Flags().StringArray("mask-host", nil, "Host whose responses are scanned by --mask-service and masked (repeatable)")
@@ -246,6 +247,10 @@ func runRun(cmd *cobra.Command, args []string) error {
 	guardResolvedIPs, _ := cmd.Flags().GetBool("guard-resolved-ips")
 	dnsAllowlist, _ := cmd.Flags().GetBool("dns-allowlist")
 	denyRequests, _ := cmd.Flags().GetStringArray("deny-request")
+	allowRequests, err := allowRequestsFromFlags(cmd.Flags())
+	if err != nil {
+		return err
+	}
 	dynamicMasking := dynamicMaskingFromFlags(cmd.Flags())
 	upstreamProxies, err := upstreamProxiesFromFlags(cmd.Flags())
 	if err != nil {
@@ -447,6 +452,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 			GuardResolvedIPs: guardResolvedIPs,
 			DNSAllowlist:     dnsAllowlist,
 			DenyRequests:     denyRequests,
+			AllowRequests:    allowRequests,
 			DynamicMasking:   dynamicMasking,
 			UpstreamProxies:  upstreamProxies,
 			RecordPath:       recordPath,

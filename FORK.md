@@ -682,8 +682,55 @@ in der VM.
 schon bei `replace_in_body` (streamend, SSE ohne Verzögerung, rund 400 MB/s). `x-gzip` wird wie `gzip` gelesen.
 
 **Grenze.** Werte unter 8 Zeichen bleiben sichtbar. Antwortet ein solcher Host trotz `identity` mit `br`
-oder `zstd`, wird die Antwort verweigert. Über 1 MiB verliert eine Antwort ihr `Content-Length`. Was
+oder `zstd`, wird die Antwort verweigert. `Range`/`If-Range` gehen an diese Hosts nicht mehr hinaus, ein
+abgebrochener Download beginnt dort also von vorn. Über 1 MiB verliert eine Antwort ihr `Content-Length`. Was
 Maskierung grundsätzlich nicht erkennt, steht in `docs/network-interception.md`. Tests: `pkg/policy/reflect_test.go`.
+
+**Nachbesserung 23.12.2026** nach einer unabhängigen Prüfung, die den echten Wert auf fünf Wegen in die VM bekam:
+
+- **Angefangenes Escape vor dem Platzhalter** (`%2` + `17-abc` liest der Server als `!7-abc`, das Echo passt
+  auf nichts mehr). Solche Anfragen werden abgelehnt, in Query, Header und Body, auch für `SB_…`
+  (`pkg/policy/splitescape.go`). Basic-Zugangsdaten sind ausgenommen, dort ist `DOMÄNE\` üblich.
+- **101-Antwort beim WebSocket** ging an `OnResponse` vorbei, ein bestätigtes Subprotokoll enthielt den Wert:
+  `MaskUpgradeResponse`.
+- **Text der Statuszeile** ist Freitext des Servers und wird durch den Standardtext ersetzt.
+- **Range-Anfragen** lieferten den Wert in zwei Hälften. Der Header wird entfernt.
+- **Zwei `Content-Encoding`-Zeilen**: gelesen wurde nur die erste.
+
+Dazu: Nach einem Wechsel der Token-Datei wird auch der vorige Wert noch maskiert, `SB_SECRET_…`-Werte auch in
+Headern und WebSocket-Frames. Zwischenantworten (100, 103) galten als endgültig und verschoben alle späteren Antworten
+der Verbindung, sie werden jetzt übersprungen. Das Ereignis bei einem ausgefallenen Upstream-Proxy enthielt die Query
+mit dem echten Wert. Tests: `pkg/net/mask_bypass_test.go`, `pkg/policy/mask_bypass_test.go`.
+
+**Bleibt offen.** Ein Endpunkt, der auf Wunsch nur einen Teil oder eine umgeformte Fassung zurückgibt
+(`substr`, Großschreibung, Hash), ist mit Maskierung nicht zu fassen.
+
+## Patch 17: Leseliste je Host (`--allow-request`)
+
+**Warum.** Sperrregeln (Patch 10) sehen Methode und Pfad, nicht die Query. ActiveCollab 4 ändert Daten
+aber bei einem reinen `GET`, sobald `async=1` in der Query steht; die Aktion selbst steht in
+`path_info`. `!GET,HEAD` reicht dort nicht.
+
+**Was.** `--allow-request JSON` (wiederholbar, `run` und `gate`): `host`, `methods`, `path`, `query`,
+`headers`, `cookies`, `body`. Ein Host, den eine Regel nennt, nimmt nur noch passende Anfragen, alles
+andere bekommt 403. Hosts ohne Regel und alte Konfigurationen bleiben unverändert.
+
+- Alles ist Positivliste: Methode, ganzer Pfad, jeder Query-Parameter mit Wert, Header über
+  einen harmlosen Grundstock hinaus, Cookies (keine), Body (keiner). Reguläre Ausdrücke müssen den
+  ganzen dekodierten Text treffen, Groß- und Kleinschreibung zählt.
+- Was zwei Server verschieden lesen könnten, wird abgelehnt statt gedeutet: doppelt kodiert,
+  doppelter Parameter, `;`, `//`, `..`, `%2F`, Steuerzeichen, kaputtes UTF-8, absolute URL.
+- Geprüft wird zweimal (`Engine.OnRequest`): die Anfrage des Gastes, dort muss ein
+  `{"secret": NAME}`-Parameter genau der Platzhalter sein, und die fertige nach allen Ersetzungen.
+- Meldungen nennen Parameter und Header beim Namen, nie einen Wert, und bei der zweiten Prüfung auch keinen
+  Namen (ein Wert mit `;` und `=` liest sich als einer). Trailer werden immer abgelehnt. Das Audit-Ereignis einer
+  abgelehnten Anfrage enthält keine Query mehr, bei **allen** Ablehnungen: Eine erst spät abgelehnte
+  trägt dort schon echte Werte.
+
+**Grenze.** Geprüft wird die Form, nicht, was der Server damit tut. Rohes TCP zur IP-Adresse des Hosts
+und HTTPS mit der IP statt des Namens laufen an der Regel vorbei, wenn die IP selbst freigegeben ist (sandburg
+tut das für SSH-Ziele); ein Secret wird dort nicht eingesetzt. Dateien: `pkg/api/allow_request.go`,
+`pkg/policy/allowrequest.go`. Tests: `pkg/net/allow_request_test.go`.
 
 ## Installation
 

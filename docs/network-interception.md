@@ -153,6 +153,23 @@ Secret placeholders are replaced in:
   server double-encoded. Store the decoded value, not a pre-encoded one.
 - the request body, only for secrets that explicitly opt in (see below)
 
+### Allowing only listed requests
+
+`--allow-request` (config: `allow_requests`) narrows a host to listed request shapes, for servers
+that change data on a `GET`. A host that no rule names is unaffected.
+
+```json
+{"host": "tickets.example.com", "methods": ["GET", "HEAD"], "path": "/api\\.php",
+ "query": {"path_info": "projects(/[0-9]+)?", "token": {"secret": "TICKET_TOKEN"}, "page?": "[0-9]{1,4}"}}
+```
+
+`path` and the query regexps must match the whole decoded text. A query parameter is required
+unless its name ends in `?`; `{"secret": NAME}` accepts exactly that secret's placeholder.
+Anything unnamed refuses the request: other parameters, headers beyond the usual harmless ones
+(add with `headers`), cookies (`cookies`), a body (`"body": true`). Ambiguous spellings (double
+encoding, repeated parameters, `;`, `//`, `..`) are refused rather than interpreted. The check runs
+on the guest's request and again on what goes out.
+
 ### Why the body is off by default
 
 A request body is handed to the remote server's application layer, which may log
@@ -424,6 +441,12 @@ frames stay uncompressed). Handling by response shape:
   not known in advance: the response reaches the guest **without
   `Content-Length`**, as `Transfer-Encoding: chunked` (see "unknown length"
   below).
+- **Status line**: the server's reason phrase is replaced by the standard one.
+- **`Range`/`If-Range`** are removed from requests to these hosts: two ranges could each
+  carry half a value. A resumed download starts over there.
+- **An unfinished escape before a placeholder** (`%`, `%2`, `\`, `\u00`, `&#`) refuses the
+  request: it would swallow the value's first character, and the echo would match nothing.
+- **Interim responses** (100, 103) are dropped; the 101 of a WebSocket handshake is masked.
 - **No body by definition** (`HEAD`, 1xx, 204, 304): only the headers are
   masked; the upstream `Content-Length` is passed on unchanged and the
   connection stays open for the next request.

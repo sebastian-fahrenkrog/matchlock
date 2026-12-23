@@ -179,6 +179,39 @@ func (d *dynamicMasker) redactPatterns() []secretPattern {
 	return pats
 }
 
+// secretPatternsFor are the runtime secrets that are restored towards host, for
+// the parts of a response the masker does not scan. Only SB_SECRET_ values of
+// a safe length: a first name would be found in unrelated headers.
+func (d *dynamicMasker) secretPatternsFor(host string) []secretPattern {
+	if d == nil {
+		return nil
+	}
+	entries := d.registry()
+	var pats []secretPattern
+	for _, p := range d.redactPatterns() {
+		if strings.HasPrefix(p.placeholder, "SB_SECRET_") && len(p.value) >= api.MinBodySecretValueLen &&
+			containsHost(entries[p.placeholder].Sources, host) {
+			pats = append(pats, p)
+		}
+	}
+	return pats
+}
+
+// splitsEscape is the check of the same name for the placeholders restore
+// would replace.
+func (d *dynamicMasker) splitsEscape(text, host string) bool {
+	if !strings.Contains(text, "SB_") {
+		return false
+	}
+	entries := d.registry()
+	for _, at := range dynPlaceholderRE.FindAllStringIndex(text, -1) {
+		if entry, ok := entries[text[at[0]:at[1]]]; ok && containsHost(entry.Sources, host) && endsInOpenEscape(text[:at[0]]) {
+			return true
+		}
+	}
+	return false
+}
+
 func containsHost(hosts []string, host string) bool {
 	for _, h := range hosts {
 		if strings.EqualFold(h, host) {
@@ -199,12 +232,18 @@ func (d *dynamicMasker) restoreRequest(req *http.Request, host string) error {
 	}
 	for key, values := range req.Header {
 		for i, v := range values {
+			if d.splitsEscape(v, host) {
+				return errx.With(api.ErrSecretLeak, ": a masked value %s", splitEscapeReason)
+			}
 			if out, n := d.restore(v, host, nil); n > 0 {
 				req.Header[key][i] = out
 			}
 		}
 	}
 	if req.URL != nil && req.URL.RawQuery != "" {
+		if d.splitsEscape(req.URL.RawQuery, host) {
+			return errx.With(api.ErrSecretLeak, ": a masked value %s", splitEscapeReason)
+		}
 		if out, n := d.restore(req.URL.RawQuery, host, url.QueryEscape); n > 0 {
 			req.URL.RawQuery = out
 		}
@@ -225,7 +264,7 @@ func (d *dynamicMasker) restoreBody(req *http.Request, host string) error {
 	if req.Body == nil || req.Body == http.NoBody {
 		return nil
 	}
-	if enc := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Encoding"))); enc != "" && enc != "identity" {
+	if contentCoding(req.Header) != "" {
 		return nil // cannot read it; the placeholder rides out as it is
 	}
 	escape, ok := bodyEscaper(req.Header.Get("Content-Type"))
@@ -240,6 +279,9 @@ func (d *dynamicMasker) restoreBody(req *http.Request, host string) error {
 		// Too large to hold: send it on as it came, with the placeholders.
 		req.Body = io.NopCloser(io.MultiReader(bytes.NewReader(data), req.Body))
 		return nil
+	}
+	if d.splitsEscape(string(data), host) {
+		return errx.With(api.ErrSecretLeak, ": a masked value %s", splitEscapeReason)
 	}
 	out, n := d.restore(string(data), host, escape)
 	if n == 0 {
@@ -325,7 +367,7 @@ func (d *dynamicMasker) maskResponse(resp *http.Response, host string) (*http.Re
 		return nil, errx.With(api.ErrBodyReplace, ": secretMasking: %s sent an event stream, which cannot be held to be scanned; it is not passed on", host)
 	}
 	var src io.Reader = resp.Body
-	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	enc := contentCoding(resp.Header)
 	switch enc {
 	case "", "identity":
 	case "gzip", "x-gzip":
@@ -343,7 +385,7 @@ func (d *dynamicMasker) maskResponse(resp *http.Response, host string) (*http.Re
 		return nil, errx.With(api.ErrBodyReplace, ": secretMasking: reading the response from %s: %v", host, err)
 	}
 	if int64(len(data)) > d.cfg.Limit {
-		return nil, errx.With(api.ErrBodyReplace, ": secretMasking: response from %s is larger than %d MiB; it is held whole to be scanned, so it is not passed on -- ask for less (a range, a filter, a page)", host, d.cfg.Limit>>20)
+		return nil, errx.With(api.ErrBodyReplace, ": secretMasking: response from %s is larger than %d MiB; it is held whole to be scanned, so it is not passed on -- ask for less (a filter, a page)", host, d.cfg.Limit>>20)
 	}
 	reply, err := d.ask(host, data)
 	if err != nil {

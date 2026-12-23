@@ -122,7 +122,7 @@ func (i *HTTPInterceptor) HandleHTTP(guestConn net.Conn, dstIP string, dstPort i
 			return
 		}
 
-		resp, err := http.ReadResponse(pc.reader, modifiedReq)
+		resp, err := readFinalResponse(pc.reader, modifiedReq)
 		if err != nil {
 			pc.conn.Close()
 			return
@@ -257,7 +257,7 @@ func (i *HTTPInterceptor) HandleHTTPS(guestConn net.Conn, dstIP string, dstPort 
 			return
 		}
 
-		resp, err := http.ReadResponse(serverReader, modifiedReq)
+		resp, err := readFinalResponse(serverReader, modifiedReq)
 		if err != nil {
 			return
 		}
@@ -344,6 +344,27 @@ func (i *HTTPInterceptor) emitEvent(req *http.Request, resp *http.Response, host
 	}
 }
 
+// urlForEvent is a request's URL without the query, like emitEvent: a request
+// that fails late already holds the real secrets there.
+func urlForEvent(req *http.Request) string {
+	shown := *req.URL
+	shown.RawQuery, shown.ForceQuery, shown.User = "", false, nil
+	return shown.String()
+}
+
+// readFinalResponse reads the answer to req, past interim ones (100, 102, 103).
+// Taking an interim answer for the final one shifts every later answer on the
+// connection by one. 101 is final: it ends HTTP on this connection.
+func readFinalResponse(r *bufio.Reader, req *http.Request) (*http.Response, error) {
+	for range 16 {
+		resp, err := http.ReadResponse(r, req)
+		if err != nil || resp.StatusCode < 100 || resp.StatusCode >= 200 || resp.StatusCode == http.StatusSwitchingProtocols {
+			return resp, err
+		}
+	}
+	return nil, errors.New("too many interim responses")
+}
+
 func (i *HTTPInterceptor) emitBlockedEvent(req *http.Request, host, reason string) {
 	if i.events == nil {
 		return
@@ -361,7 +382,7 @@ func (i *HTTPInterceptor) emitBlockedEvent(req *http.Request, host, reason strin
 
 	if req != nil {
 		event.Network.Method = req.Method
-		event.Network.URL = req.URL.String()
+		event.Network.URL = urlForEvent(req)
 	}
 
 	select {
@@ -497,6 +518,7 @@ func headerHasToken(h http.Header, key, token string) bool {
 // handshake; they may already hold the first frames, so the copy drains them
 // before touching the raw connections.
 func (i *HTTPInterceptor) tunnelWebSocket(guestConn net.Conn, guestReader *bufio.Reader, upstreamConn net.Conn, upstreamReader *bufio.Reader, resp *http.Response, exchange *audit.Exchange, host string, req *http.Request, secure bool, start time.Time) {
+	i.policy.MaskUpgradeResponse(resp, host)
 	// Relay the 101 before any frame is forwarded.
 	if err := writeResponseHead(guestConn, resp); err != nil {
 		upstreamConn.Close()

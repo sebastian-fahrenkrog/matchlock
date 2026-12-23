@@ -24,6 +24,8 @@ type Engine struct {
 	networkRules []compiledNetworkRule
 	networkHook  networkHookInvoker
 	denyRequests []denyRequestRule
+	// allowRequests is patch 17; a host one of them names takes nothing else.
+	allowRequests []allowRule
 	// bodyTargets holds the compiled ReplaceInBody targets per secret name.
 	// A secret absent here (or with an empty slice) never gets body
 	// substitution and never tightens the body leak check.
@@ -57,9 +59,10 @@ type Engine struct {
 // cachedSecret vermeidet, bei jedem Request die Platte anzufassen; die Datei
 // wird nur neu gelesen, wenn sich mtime oder Größe geändert haben.
 type cachedSecret struct {
-	value   string
-	modTime time.Time
-	size    int64
+	value    string
+	previous string // the value before the last change, still masked
+	modTime  time.Time
+	size     int64
 }
 
 func NewEngine(config *api.NetworkConfig) *Engine {
@@ -68,16 +71,17 @@ func NewEngine(config *api.NetworkConfig) *Engine {
 	}
 
 	e := &Engine{
-		config:       config,
-		placeholders: make(map[string]string),
-		networkRules: compileNetworkRules(config.Interception),
-		networkHook:  newNetworkHookInvoker(config),
-		denyRequests: compileDenyRequests(config.DenyRequests),
-		bodyTargets:  make(map[string][]bodyTarget),
-		fileCache:    make(map[string]cachedSecret),
-		maskMatchers: make(map[string]*secretMatcher),
-		dyn:          newDynamicMasker(config.DynamicMasking),
-		upstream:     compileUpstreamRoutes(config.UpstreamProxies),
+		config:        config,
+		placeholders:  make(map[string]string),
+		networkRules:  compileNetworkRules(config.Interception),
+		networkHook:   newNetworkHookInvoker(config),
+		denyRequests:  compileDenyRequests(config.DenyRequests),
+		allowRequests: compileAllowRequests(config.AllowRequests),
+		bodyTargets:   make(map[string][]bodyTarget),
+		fileCache:     make(map[string]cachedSecret),
+		maskMatchers:  make(map[string]*secretMatcher),
+		dyn:           newDynamicMasker(config.DynamicMasking),
+		upstream:      compileUpstreamRoutes(config.UpstreamProxies),
 	}
 
 	e.configErr = duplicatePlaceholderError(config.Secrets)
@@ -337,6 +341,10 @@ func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error
 		return nil, errx.With(api.ErrRequestDenied, ": %s %s %s (rule %q)", req.Method, host, cleanRequestPath(req), rule.raw)
 	}
 
+	if why := e.notAllowedRequest(req, host, func(name string) string { return e.placeholders[name] }); why != "" {
+		return nil, errx.With(api.ErrRequestDenied, ": %s %s %s (allow_requests: %s)", req.Method, host, cleanRequestPath(req), why)
+	}
+
 	if err := e.applyBeforeNetworkRules(req, host); err != nil {
 		return nil, err
 	}
@@ -380,6 +388,10 @@ func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error
 			// Lieber den Platzhalter rausgehen lassen und ein 401 kassieren als
 			// still ein leeres Credential einzusetzen.
 			continue
+		}
+		if requestSplitsEscape(req, secret.Placeholder) ||
+			len(e.bodyTargets[name]) > 0 && pending.containsPlaceholder(secret.Placeholder) && splitsEscape(string(pending.raw), secret.Placeholder) {
+			return nil, errx.With(api.ErrSecretLeak, ": secret %q %s", name, splitEscapeReason)
 		}
 		headerPairs = append(headerPairs, secret.Placeholder, value)
 
@@ -437,6 +449,13 @@ func (e *Engine) OnRequest(req *http.Request, host string) (*http.Request, error
 	// Patch 13: a model request leaves masked.
 	if err := e.dyn.maskAPIRequest(req, host); err != nil {
 		return nil, err
+	}
+	// Patch 17 again, on what really goes out: hooks, secrets and restored
+	// placeholders may have changed it. From here on req holds real values, so
+	// the reason stays out of the message.
+	if why := e.notAllowedRequest(req, host, func(name string) string { return e.resolveValue(name, e.config.Secrets[name]) }); why != "" {
+		// Not even a name: a value with ";" or "=" in it reads as one.
+		return nil, errx.With(api.ErrRequestDenied, ": %s %s (allow_requests: with the real values filled in it is no longer on the list)", req.Method, host)
 	}
 
 	return req, nil
@@ -514,8 +533,20 @@ func (e *Engine) resolveValue(name string, secret api.Secret) string {
 		return cached.value
 	}
 
-	e.fileCache[name] = cachedSecret{value: value, modTime: info.ModTime(), size: info.Size()}
+	previous := cached.previous
+	if hasCached && cached.value != value {
+		previous = cached.value
+	}
+	e.fileCache[name] = cachedSecret{value: value, previous: previous, modTime: info.ModTime(), size: info.Size()}
 	return value
+}
+
+// previousValue is the value a file-backed secret had before its last change. A
+// request sent just before the change is still answered with it.
+func (e *Engine) previousValue(name string) string {
+	e.fileMu.Lock()
+	defer e.fileMu.Unlock()
+	return e.fileCache[name].previous
 }
 
 // Redact ersetzt jeden echten Secret-Wert durch seinen Platzhalter.

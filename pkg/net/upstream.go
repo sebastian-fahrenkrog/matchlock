@@ -190,7 +190,7 @@ func (i *HTTPInterceptor) emitUpstreamFailure(req *http.Request, host string, er
 	}
 	if req != nil {
 		event.Network.Method = req.Method
-		event.Network.URL = req.URL.String()
+		event.Network.URL = urlForEvent(req)
 	}
 	select {
 	case i.events <- event:

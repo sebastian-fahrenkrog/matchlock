@@ -75,6 +75,22 @@ func (e *Engine) bodyTargetMatches(name string, req *http.Request) bool {
 func prepareBodySecretRequest(req *http.Request) {
 	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Del("Sec-WebSocket-Extensions")
+	// Two ranges could each carry half of a reflected value, which neither
+	// answer shows as a match. Without the header the server sends the whole.
+	req.Header.Del("Range")
+	req.Header.Del("If-Range")
+}
+
+// contentCoding is the body's coding over all Content-Encoding lines, "" for
+// none. Several codings come back as a list, which no caller accepts.
+func contentCoding(h http.Header) string {
+	var codings []string
+	for _, c := range strings.Split(strings.ToLower(strings.Join(h.Values("Content-Encoding"), ",")), ",") {
+		if c = strings.TrimSpace(c); c != "" && c != "identity" {
+			codings = append(codings, c)
+		}
+	}
+	return strings.Join(codings, ", ")
 }
 
 // pendingBody is a request body buffered for substitution and the body leak
@@ -119,7 +135,7 @@ func (e *Engine) bufferRequestBody(req *http.Request) (*pendingBody, error) {
 		return nil, errx.With(api.ErrBodyReplace, ": request body exceeds %d bytes", maxRequestBodyReplaceBytes)
 	}
 
-	enc := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Encoding")))
+	enc := contentCoding(req.Header)
 	return &pendingBody{
 		raw:         data,
 		present:     true,
@@ -329,14 +345,13 @@ func ResponseHasNoBody(resp *http.Response) bool {
 // grow with its size.
 const maxBufferedMaskBody = 1 << 20
 
-// responseMatcher returns the matcher over every secret whose hosts admit this
-// response's host, or nil when there is none. Not only those with ReplaceInBody:
+// responsePatterns lists every secret whose hosts admit this response's host. Not only those with ReplaceInBody:
 // a value put into a header or the query comes back just as well, in an error
 // page that shows the URL for one (patch 16). All of a host's secrets go
 // into ONE automaton, in name order: masking them one after the other would
 // let a secret that is a prefix of another be replaced first and leave the
 // rest of the longer one standing. The caller holds e.mu.
-func (e *Engine) responseMatcher(host string) *secretMatcher {
+func (e *Engine) responsePatterns(host string, extra ...secretPattern) []secretPattern {
 	names := make([]string, 0, len(e.config.Secrets))
 	for name := range e.config.Secrets {
 		if e.isSecretAllowedForHost(name, host) {
@@ -359,7 +374,26 @@ func (e *Engine) responseMatcher(host string) *secretMatcher {
 			continue
 		}
 		pats = append(pats, secretPattern{value: value, placeholder: secret.Placeholder})
+		if old := e.previousValue(name); len(old) >= api.MinBodySecretValueLen {
+			pats = append(pats, secretPattern{value: old, placeholder: secret.Placeholder})
+		}
 	}
+	return append(pats, extra...)
+}
+
+// responseMatcher is the matcher for a host's bodies; headMatcher the one for
+// everything the runtime masker (patch 12) does not see: status line, headers,
+// trailers and WebSocket frames. The latter also knows the runtime secrets that
+// are restored towards this host. Both are nil when there is nothing to mask.
+func (e *Engine) responseMatcher(host string) *secretMatcher {
+	return e.matcherOrNil(e.responsePatterns(host))
+}
+
+func (e *Engine) headMatcher(host string) *secretMatcher {
+	return e.matcherOrNil(e.responsePatterns(host, e.dyn.secretPatternsFor(host)...))
+}
+
+func (e *Engine) matcherOrNil(pats []secretPattern) *secretMatcher {
 	if len(pats) == 0 {
 		return nil
 	}
@@ -393,13 +427,35 @@ func (e *Engine) WebSocketFrameMasker(host string) func(io.Reader) io.Reader {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
-	m := e.responseMatcher(strings.Split(host, ":")[0])
+	m := e.headMatcher(strings.Split(host, ":")[0])
 	if m == nil {
 		return nil
 	}
 	return func(r io.Reader) io.Reader {
 		return newWSMaskingReader(r, m)
 	}
+}
+
+// maskResponseHead masks the headers and drops the server's own reason phrase,
+// which is free text ("404 No user <token>") no client needs. Returns the
+// matcher for the trailers, nil when there is nothing to mask.
+func (e *Engine) maskResponseHead(resp *http.Response, host string) *secretMatcher {
+	head := e.headMatcher(host)
+	if head == nil {
+		return nil
+	}
+	maskHTTPHeader(resp.Header, head)
+	resp.Status = strconv.Itoa(resp.StatusCode) + " " + http.StatusText(resp.StatusCode)
+	return head
+}
+
+// MaskUpgradeResponse masks the 101 answer of a WebSocket handshake, which goes
+// to the guest without OnResponse. A server confirms the subprotocol by sending
+// it back, and some clients put a token there. Takes e.mu itself.
+func (e *Engine) MaskUpgradeResponse(resp *http.Response, host string) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	e.maskResponseHead(resp, strings.Split(host, ":")[0])
 }
 
 // maskSecretsInResponse replaces any reflected real secret value with its
@@ -409,26 +465,25 @@ func (e *Engine) maskSecretsInResponse(resp *http.Response, host string) (*http.
 	if resp == nil {
 		return resp, nil
 	}
+	head := e.maskResponseHead(resp, host)
 	matcher := e.responseMatcher(host)
 	if matcher == nil {
 		return resp, nil
 	}
-
-	maskHTTPHeader(resp.Header, matcher)
 
 	// A response to HEAD, and a 1xx/204/304, has no body whatever its headers
 	// say. Its Content-Length describes the resource, not bytes that follow, so
 	// it is passed on unchanged: there is nothing to mask, and dropping it would
 	// make the proxy close the connection for no reason.
 	if resp.Body == nil || ResponseHasNoBody(resp) {
-		maskHTTPHeader(resp.Trailer, matcher)
+		maskHTTPHeader(resp.Trailer, head)
 		return resp, nil
 	}
 
 	// Decode content coding so a reflected secret is actually visible. Accept-
 	// Encoding was forced to identity on the request; a server that compresses
 	// anyway is handled for gzip and refused otherwise (the safe side).
-	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	enc := contentCoding(resp.Header)
 	closers := []io.Closer{resp.Body}
 	var src io.Reader = resp.Body
 	switch enc {
@@ -472,7 +527,7 @@ func (e *Engine) maskSecretsInResponse(resp *http.Response, host string) (*http.
 			_ = resp.Body.Close()
 			raw = matcher.maskAll(raw)
 			// The body is fully read, so trailer values (if any) are now populated.
-			maskHTTPHeader(resp.Trailer, matcher)
+			maskHTTPHeader(resp.Trailer, head)
 			resp.Body = io.NopCloser(bytes.NewReader(raw))
 			resp.ContentLength = int64(len(raw))
 			resp.Header.Set("Content-Length", strconv.Itoa(len(raw)))
@@ -483,7 +538,7 @@ func (e *Engine) maskSecretsInResponse(resp *http.Response, host string) (*http.
 		src = io.MultiReader(bytes.NewReader(raw), src)
 	}
 
-	onEOF := func() { maskHTTPHeader(resp.Trailer, matcher) }
+	onEOF := func() { maskHTTPHeader(resp.Trailer, head) }
 	masked := newMaskingReader(src, matcher, onEOF)
 	resp.Body = &multiCloseReader{r: masked, closers: closers}
 	resp.ContentLength = -1

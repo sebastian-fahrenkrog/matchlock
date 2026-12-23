@@ -121,6 +121,9 @@ type NetworkConfig struct {
 	// key, a runner registration token, a webhook. An entry that does not
 	// parse fails Validate, so a broken deny never turns into no deny.
 	DenyRequests []string `json:"deny_requests,omitempty"`
+	// AllowRequests narrows a host to the listed request shapes, query, headers,
+	// cookies and body included (patch 17). A host no entry names is unaffected.
+	AllowRequests []AllowRequest `json:"allow_requests,omitempty"`
 	// DynamicMasking masks secrets found at runtime (patch 12, sandburg's
 	// secretMasking): responses from Hosts are scanned by an external masker
 	// and placeholders from its registry are restored towards their source host.
@@ -320,6 +323,9 @@ func (n *NetworkConfig) Validate() error {
 		return err
 	}
 	if err := ValidateDenyRequests(n.DenyRequests); err != nil {
+		return err
+	}
+	if err := ValidateAllowRequests(n.AllowRequests, n.Secrets); err != nil {
 		return err
 	}
 	if err := n.DynamicMasking.Validate(); err != nil {
