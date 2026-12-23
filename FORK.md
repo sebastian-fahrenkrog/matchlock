@@ -641,6 +641,32 @@ dann `502`; der nächste Tunnel geht über einen anderen Knoten.
 | `cmd/matchlock/upstream_flags.go`, `cmd_run.go`, `cmd_gate.go` | Flags für `run` und `gate` |
 | `pkg/net/upstream_test.go`, `pkg/policy/upstream_test.go`, `pkg/api/upstream_proxy_test.go` | Tunnel für HTTP/HTTPS/WebSocket, Header nur zum Proxy, Pool-Trennung, direkter Host unberührt, Allowlist entscheidet, 407 → 502 ohne Passwort, Wildcards, Rotation, Ablehnungen beim Parsen |
 
+## Patch 15: Mounts bleiben unter sich (`pkg/vfs/realfs.go`, `router.go`)
+
+**Warum.** Der VFS-Server auf dem Host öffnete Pfade mit `os.Open`/`os.Stat` und folgte dabei
+Symlinks. Der Gast kann zwar keine anlegen (`OpSymlink` ist nicht verdrahtet), aber vorhandene
+benutzen und umbenennen. Gemessen am 23.12.2026 in einer VM mit erfundenen Dateien:
+
+- Ein Link im Projekt, der nach draußen zeigt (`.venv/bin/python` auf das Homebrew-Python), war
+  aus der VM lesbar **und beschreibbar**, mit den Rechten des Aufrufers.
+- `.Sandburg.json` las und schrieb die echte `.sandburg.json` am Nur-Lese-Mount vorbei: Der
+  Router verglich Pfade zeichengenau, das Dateisystem des Mac unterscheidet Groß- und
+  Kleinschreibung nicht (auch nicht `ſ`/`s`, `ﬁ`/`fi`).
+- Nach `mv .git .git2` lag `.git/hooks` unter einem Namen, zu dem kein Mount mehr passte.
+
+**Was.** `RealFSProvider` hält einen Deskriptor auf das Wurzelverzeichnis und geht von dort
+Element für Element mit `openat`/`O_NOFOLLOW`; an einem Link bricht er mit `ELOOP` ab. Der
+Router löst den Link dann im Namensraum des **Gastes** auf und beginnt von vorn: Ein Link in
+einen Nur-Lese-Mount endet in diesem Mount, einer aus allen Mounts heraus oder ein absoluter
+gibt `EACCES`. Zwischen Prüfen und Öffnen liegt keine Lücke, weil die eigentliche Operation
+nie einem Link folgt. Mountpunkte werden auf macOS gefaltet verglichen (NFD, Casefold, NFD;
+gegen alle Codepoints auf APFS geprüft), unter Linux weiter zeichengenau. Ein Verzeichnis, das
+ein Mountpunkt ist oder einen enthält, lässt sich nicht umbenennen, ersetzen oder löschen
+(`EBUSY`, wie bei einem echten Mount).
+
+**Folge.** Links nach draußen gehen im Gast nicht mehr. Was er braucht, bekommt einen eigenen
+Mount. Tests: `pkg/vfs/confine_test.go`.
+
 ## Installation
 
 ```bash
