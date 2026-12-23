@@ -223,7 +223,7 @@ It applies to every host that a secret names, whether or not the secret has
 `replace_in_body`. A value shorter than 8 bytes is not masked: it would match
 unrelated text.
 
-For every response from a host that has a body-replacement secret (not just the
+For every response from such a host (not just the
 login response), the real value is replaced with the placeholder before the
 response reaches the VM, in response headers, body and trailers.
 
