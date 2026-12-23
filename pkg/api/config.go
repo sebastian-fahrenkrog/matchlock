@@ -180,7 +180,7 @@ func (d *DynamicMasking) Validate() error {
 }
 
 // ValidateDenyRequests checks every DenyRequests entry: three fields, a
-// method that is "*" or letters only, a host, a path regexp that compiles.
+// method that is "*", letters only or "!" and a list, a host, a path regexp that compiles.
 func ValidateDenyRequests(entries []string) error {
 	for _, entry := range entries {
 		if _, _, _, err := ParseDenyRequest(entry); err != nil {
@@ -191,7 +191,8 @@ func ValidateDenyRequests(entries []string) error {
 }
 
 // ParseDenyRequest splits a DenyRequests entry into method (upper-cased, "*"
-// for any), host glob and compiled path regexp.
+// for any, "!GET,HEAD" for every method but those), host glob and compiled path
+// regexp.
 func ParseDenyRequest(entry string) (string, string, *regexp.Regexp, error) {
 	fields := strings.Fields(entry)
 	if len(fields) != 3 {
@@ -199,9 +200,13 @@ func ParseDenyRequest(entry string) (string, string, *regexp.Regexp, error) {
 	}
 	method := strings.ToUpper(fields[0])
 	if method != "*" {
-		for _, r := range method {
-			if r < 'A' || r > 'Z' {
-				return "", "", nil, errx.With(ErrInvalidConfig, ": deny_requests entry %q: method must be letters or *", entry)
+		names := []string{method}
+		if list, negated := strings.CutPrefix(method, "!"); negated {
+			names = strings.Split(list, ",")
+		}
+		for _, name := range names {
+			if name == "" || strings.Trim(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") != "" {
+				return "", "", nil, errx.With(ErrInvalidConfig, ": deny_requests entry %q: method must be letters, * or !METHOD[,METHOD...]", entry)
 			}
 		}
 	}

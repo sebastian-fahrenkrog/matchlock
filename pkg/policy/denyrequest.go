@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/jingkaihe/matchlock/pkg/api"
@@ -12,7 +13,7 @@ import (
 // denyRequestRule is one compiled DenyRequests entry (patch 10): a request on
 // an allowed host that is refused before any secret is put in.
 type denyRequestRule struct {
-	method string // upper-case, or "*" for any
+	method string // upper-case, "*" for any, "!GET,HEAD" for all but those
 	host   string // glob, as in the allowlist
 	path   *regexp.Regexp
 	raw    string
@@ -52,8 +53,30 @@ func cleanRequestPath(req *http.Request) string {
 	return strings.ToLower(path.Clean(p))
 }
 
-func (r denyRequestRule) matches(method, host, cleanPath string) bool {
-	if r.method != "*" && r.method != strings.ToUpper(method) {
+// methodOverrideHeaders make some servers treat a request as another method.
+var methodOverrideHeaders = []string{"X-Http-Method-Override", "X-Http-Method", "X-Method-Override"}
+
+func (r denyRequestRule) matchesMethod(req *http.Request) bool {
+	allowed, negated := strings.CutPrefix(r.method, "!")
+	if !negated {
+		return r.method == "*" || r.method == strings.ToUpper(req.Method)
+	}
+	names := strings.Split(allowed, ",")
+	if !slices.Contains(names, strings.ToUpper(req.Method)) {
+		return true
+	}
+	for _, header := range methodOverrideHeaders {
+		for _, value := range req.Header.Values(header) {
+			if !slices.Contains(names, strings.ToUpper(strings.TrimSpace(value))) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (r denyRequestRule) matches(req *http.Request, host, cleanPath string) bool {
+	if !r.matchesMethod(req) {
 		return false
 	}
 	if !matchGlob(r.host, host) {
@@ -69,7 +92,7 @@ func (e *Engine) deniedRequest(req *http.Request, host string) *denyRequestRule 
 	}
 	cleanPath := cleanRequestPath(req)
 	for i := range e.denyRequests {
-		if e.denyRequests[i].matches(req.Method, host, cleanPath) {
+		if e.denyRequests[i].matches(req, host, cleanPath) {
 			return &e.denyRequests[i]
 		}
 	}

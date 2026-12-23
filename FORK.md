@@ -433,6 +433,9 @@ reisen mit (Domain Fronting).
   Ein Eintrag, der nicht parst, lässt `NetworkConfig.Validate` scheitern; käme er trotzdem
   bis zur Engine, wird daraus eine Regel, die alles verweigert — eine kaputte Sperre darf nie
   als keine Sperre lesen.
+- Seit 23.12.2026 auch `!GET,HEAD HOST PATH-REGEX`: jede Methode **außer** den genannten, auch
+  unübliche wie `PROPFIND`. So bleibt ein Host nur lesbar. Diese Form verweigert auch ein `GET`, das per
+  `X-HTTP-Method-Override` (`X-HTTP-Method`, `X-Method-Override`) eine andere Methode verlangt.
 - In `HandleHTTPS` wird nach `ReadRequest` der `Host` (ohne Port, ohne Punkt am Ende,
   ohne Groß/Klein) mit dem TLS-Servernamen verglichen; weicht er ab, antwortet der Proxy mit
   403 und `Host header does not match the TLS server name`, protokolliert als `blocked`. Ein
