@@ -749,14 +749,24 @@ Kappen der Capabilities abschaltet. Das ist mehr als nötig.
 | `no_new_privs` | ja | **nein** | nein |
 | seccomp: `process_vm_readv`, `process_vm_writev`, `ptrace`, `kexec_load`, `kexec_file_load` → `EPERM` | ja | ja | nein |
 | seccomp zusätzlich: `bpf`, `perf_event_open`, `init_module`, `finit_module`, `delete_module` → `EPERM` | nein | **ja** | nein |
+| `/proc/sys` read-only (Bind-Mount, in guest-init vor dem Agent und im Launcher auf dem frischen `/proc` jedes Befehls) | nein | **ja** | nein |
 
 Alle übrigen Capabilities bleiben im Bounding-Set, also alles, was Paketverwaltung braucht (`CHOWN`,
 `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `SETUID`, `SETGID`, `SETFCAP`, `SYS_CHROOT`, `MKNOD` …). Ohne
 `no_new_privs` darf seccomp nur ein Prozess mit `CAP_SYS_ADMIN` setzen; der Launcher läuft als root
 und hat sie im effektiven Set noch (das Kappen des Bounding-Sets wirkt erst beim `execve`). Root im
 Gast über `sudo` bekommt danach die Capabilities des Bounding-Sets: kein `mount` (ohne `SYS_ADMIN`),
-keine Module, kein `ptrace`, kein kexec. Die zusätzlichen seccomp-Einträge sperren, was root sonst über
-`CAP_BPF`/`CAP_PERFMON` erreichte. User-Namespaces (`unshare -U`) bleiben wie im Standard möglich.
+keine Module, kein `ptrace`, kein kexec, und den Read-only-Bind auf `/proc/sys` kann es nicht aufheben
+(`kernel.core_pattern`, `kernel.modprobe` und andere Sysctls bleiben, wie sie sind).
+
+Das alles ist Härtung im Gast, keine Grenze. Die zusätzlichen seccomp-Einträge machen den Zugriff auf
+`bpf` und `perf_event_open` nur schwerer. User-Namespaces (`unshare -U`) bleiben wie im Standard möglich
+und geben darin volle Capabilities; dort wirken nur noch die Sperren, die der Kernel in Namespaces ohnehin
+setzt, und der seccomp-Filter. Ein Kernelfehler, der über einen erlaubten Syscall erreichbar ist, bleibt erreichbar.
+Die Grenze bleibt die VM.
+
+`/proc/sys` read-only kann Paket-Skripte stören, die Sysctls setzen (etwa `sysctl --system` im
+`postinst` von `procps`). Meist endet das mit einer Warnung; im echten Lauf nicht geprüft.
 
 **Grenze.** Root im Gast schwächt nur die Härtung im Gast; Host-Isolation und Netz-Gate sind davon
 unberührt. Root kann im Gast die Netzkonfiguration ändern, rohe Pakete senden und Blockgeräte direkt
@@ -776,7 +786,8 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o guest-init ./cmd/gue
 
 | Datei | Änderung |
 |---|---|
-| `internal/guestruntime/agent/sandbox_proc.go` | `sandboxMode`, `sandboxModeFromCmdline`, `droppedCapabilities`, `blockedSyscallsFor`, `buildSeccompFilterFor` |
+| `internal/guestruntime/agent/sandbox_proc.go` | `sandboxMode`, `sandboxModeFromCmdline`, `droppedCapabilities`, `blockedSyscallsFor`, `buildSeccompFilterFor`, `protectsProcSys`, `bindReadOnly`, `ProtectProcSys` |
+| `cmd/guest-init/main.go` | `ProtectProcSys` vor dem Start von guest-fused und guest-agent |
 | `pkg/vm/backend.go` | `VMConfig.AllowSudo`, `GuestHardeningKernelArg` |
 | `pkg/vm/darwin/backend.go`, `pkg/vm/linux/backend.go` | Kernel-Argument über `GuestHardeningKernelArg` |
 | `pkg/api/config.go`, `pkg/sandbox/sandbox_*.go` | `Config.AllowSudo` (`allow_sudo`) bis zur VM |
@@ -805,11 +816,12 @@ gebaut. Deshalb liest und schreibt der Host das Dateisystem darin nie: kein `deb
   formatiert. Eine vorhandene wird genommen, wie sie ist (`--disk-size` gilt dann nicht); eine vorhandene
   leere Datei wird abgelehnt (`persistent rootfs upper exists but is empty`), statt sie zu formatieren.
 - Geöffnet wird mit `O_NOFOLLOW`: ein Symlink (auch ein hängender) wird abgelehnt, ebenso alles, was
-  keine reguläre Datei ist (Verzeichnis, FIFO, Gerät).
+  keine reguläre Datei ist (Verzeichnis, FIFO, Gerät), und eine Datei mit mehr als einem Hardlink
+  (`st_nlink != 1`), denn ein zweiter Name könnte in einem Ordner liegen, den die VM als Mount sieht.
 - Für die Laufzeit der VM hält matchlock ein exklusives `flock` auf der geöffneten Datei. Ein zweiter
   Start mit demselben Pfad scheitert sofort mit `persistent rootfs upper is in use by another VM: <pfad>`.
 - Nach dem Öffnen und unmittelbar vor `backend.Create` prüft matchlock, dass der Pfad noch dieselbe Datei
-  (Gerät und Inode) ist, die es gesperrt hat.
+  (Gerät und Inode) ist, die es gesperrt hat, und dass sie weiter genau einen Hardlink hat.
 - Aufräumen und Lifecycle-Reaping löschen die Datei nie. Sie steht nicht in `Resources.RootfsPath`
   (nur das kurzlebige Upper steht dort), also löscht sie auch ein älteres `matchlock prune` nicht.
 
@@ -854,7 +866,7 @@ außerhalb jedes Ordners, den die VM als Mount sieht.
 
 Tests: `pkg/sandbox/upper_disk_test.go` (anlegen, wiederverwenden, ein vorhandenes Image bleibt Byte für
 Byte unverändert, auch wenn es kein Dateisystem ist; CA landet auf der Bootstrap-Disk; leere vorhandene
-Datei abgelehnt; Sperre gegen zweite VM; Symlink und Nicht-Datei abgelehnt; Austausch erkannt), unter macOS
+Datei abgelehnt; Sperre gegen zweite VM; Symlink, Nicht-Datei und Hardlink abgelehnt; Austausch erkannt), unter macOS
 und Linux. `cmd/guest-init/runtime_install_test.go` (Symlink auf `/opt/matchlock` nach außen, Symlink
 als Zieldatei, Datei statt Verzeichnis, nicht leeres Verzeichnis, alte CA entfernt, kein Schreiben durch
 einen Symlink), `pkg/vm/darwin/kernel_args_test.go`.

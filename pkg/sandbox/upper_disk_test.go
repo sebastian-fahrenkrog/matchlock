@@ -238,3 +238,32 @@ func TestUpperDiskRefreshEphemeralKeepsDefaultBehaviour(t *testing.T) {
 	assert.Equal(t, "fresh-guest-init", debugfsCat(t, path, "/upper/init"))
 	assert.Equal(t, "ca", debugfsCat(t, path, guestCACertPath))
 }
+
+func TestUpperDiskPersistentRefusesHardLinks(t *testing.T) {
+	requireE2fsprogs(t)
+	dir := t.TempDir()
+	persistent := filepath.Join(dir, "upper.ext4")
+
+	u, err := acquireUpperDisk("", persistent, 16)
+	require.NoError(t, err)
+	require.NoError(t, u.verify())
+
+	// A second name appearing while the VM is being prepared is caught by
+	// the check before the start.
+	second := filepath.Join(dir, "second-name.ext4")
+	require.NoError(t, os.Link(persistent, second))
+	require.ErrorIs(t, u.verify(), ErrRootfsUpperHardLinked)
+	require.NoError(t, u.release())
+
+	// An image that already has a second name is refused when opened.
+	_, err = acquireUpperDisk("", persistent, 16)
+	require.ErrorIs(t, err, ErrRootfsUpperHardLinked)
+	_, err = acquireUpperDisk("", second, 16)
+	require.ErrorIs(t, err, ErrRootfsUpperHardLinked)
+	require.FileExists(t, persistent, "a refused image is never removed")
+
+	require.NoError(t, os.Remove(second))
+	u2, err := acquireUpperDisk("", persistent, 16)
+	require.NoError(t, err, "a single link is accepted again")
+	require.NoError(t, u2.release())
+}

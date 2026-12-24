@@ -84,6 +84,9 @@ func openPersistentUpper(path string, sizeMB int64) (*upperDisk, error) {
 	if !info.Mode().IsRegular() {
 		return fail(errx.With(ErrRootfsUpperNotRegular, ": %s (%s)", absPath, info.Mode().Type()))
 	}
+	if err := checkSingleLink(absPath, info); err != nil {
+		return fail(err)
+	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			// Never remove a file another VM holds, even if this call created it.
@@ -146,8 +149,9 @@ func classifyOpenError(path string, err error) error {
 }
 
 // verify checks that the path still names the regular file this disk holds
-// locked, so debugfs and the hypervisor, which open it by path, see the same
-// inode. A no-op for the ephemeral image.
+// locked, with no second hard link, so the hypervisor, which opens it by
+// path, sees the same inode and no other name reaches it. A no-op for the
+// ephemeral image.
 func (u *upperDisk) verify() error {
 	if !u.persistent {
 		return nil
@@ -165,6 +169,20 @@ func (u *upperDisk) verify() error {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || uint64(st.Dev) != u.dev || uint64(st.Ino) != u.ino { //nolint:unconvert // Dev is int32 on darwin
 		return errx.With(ErrRootfsUpperChanged, ": %s", u.path)
+	}
+	return checkSingleLink(u.path, info)
+}
+
+// checkSingleLink refuses an image with more than one hard link: another
+// name for the same inode could sit somewhere the lock and the symlink checks
+// do not cover, for example inside a directory the VM mounts.
+func checkSingleLink(path string, info os.FileInfo) error {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return errx.With(ErrRootfsUpperOpen, " %s: no stat data", path)
+	}
+	if n := uint64(st.Nlink); n != 1 { //nolint:unconvert // Nlink is uint16 on darwin
+		return errx.With(ErrRootfsUpperHardLinked, ": %s has %d links", path, n)
 	}
 	return nil
 }

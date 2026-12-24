@@ -33,6 +33,7 @@ var (
 	ErrRootfsUpperInUse      = errors.New("persistent rootfs upper is in use by another VM")
 	ErrRootfsUpperChanged    = errors.New("persistent rootfs upper was replaced while preparing")
 	ErrRootfsUpperEmpty      = errors.New("persistent rootfs upper exists but is empty")
+	ErrRootfsUpperHardLinked = errors.New("persistent rootfs upper has more than one hard link")
 
 	// Sandbox lifecycle errors (shared between darwin and linux)
 	ErrRegisterState          = errors.New("register VM state")

@@ -256,6 +256,44 @@ func launcherMode() sandboxMode {
 	return sandboxModeFromCmdline(string(data))
 }
 
+// procSysPath is bind-mounted read-only over itself in allow-sudo mode.
+const procSysPath = "/proc/sys"
+
+// mountFunc matches syscall.Mount; tests pass a recorder.
+type mountFunc func(source, target, fstype string, flags uintptr, data string) error
+
+// protectsProcSys reports whether /proc/sys is made read-only. Only in
+// allow-sudo mode: there root is reachable through sudo, and without
+// CAP_SYS_ADMIN it can no longer undo the read-only bind mount, so
+// kernel.core_pattern, kernel.modprobe and the rest stay as they are. In
+// the default mode root keeps the old behaviour; privileged skips all
+// in-guest hardening.
+func protectsProcSys(mode sandboxMode) bool {
+	return mode == sandboxModeAllowSudo
+}
+
+// bindReadOnly bind-mounts path over itself and remounts that bind read-only.
+func bindReadOnly(path string, mount mountFunc) error {
+	if err := mount(path, path, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+		return errx.With(ErrProtectProcSys, " bind %s: %w", path, err)
+	}
+	if err := mount("", path, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY|syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, ""); err != nil {
+		return errx.With(ErrProtectProcSys, " remount %s read-only: %w", path, err)
+	}
+	return nil
+}
+
+// ProtectProcSys makes /proc/sys read-only when the kernel command line asks
+// for allow-sudo mode. guest-init calls it before starting guest-agent; the
+// sandbox launcher repeats it on the fresh /proc it mounts for each workload.
+// It needs CAP_SYS_ADMIN and must run before capabilities are dropped.
+func ProtectProcSys() error {
+	if !protectsProcSys(launcherMode()) {
+		return nil
+	}
+	return bindReadOnly(procSysPath, syscall.Mount)
+}
+
 // isSandboxLauncher returns true if this process was re-execed as a sandbox launcher.
 func isSandboxLauncher() bool {
 	return os.Getenv(sandboxLauncherEnvKey) == "1"
@@ -273,6 +311,15 @@ func runSandboxLauncher() {
 	syscall.Mount("proc", "/proc", "proc", 0, "")
 
 	mode := launcherMode()
+
+	// The fresh /proc has a writable /proc/sys again; in allow-sudo mode make
+	// it read-only while the launcher still holds CAP_SYS_ADMIN.
+	if protectsProcSys(mode) {
+		if err := bindReadOnly(procSysPath, syscall.Mount); err != nil {
+			fmt.Fprintf(os.Stderr, "matchlock: %v\n", err)
+			os.Exit(127)
+		}
+	}
 
 	// Drop specific dangerous capabilities from the bounding set
 	for _, cap := range droppedCapabilities(mode) {

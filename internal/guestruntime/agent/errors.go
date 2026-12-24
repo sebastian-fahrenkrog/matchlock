@@ -17,4 +17,7 @@ var (
 	ErrResolveGID    = errors.New("resolve gid")
 	ErrUserNotFound  = errors.New("user not found")
 	ErrGroupNotFound = errors.New("group not found")
+
+	// Hardening errors
+	ErrProtectProcSys = errors.New("make /proc/sys read-only")
 )

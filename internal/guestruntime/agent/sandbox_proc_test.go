@@ -3,7 +3,9 @@
 package guestagent
 
 import (
+	"os"
 	"runtime"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -234,4 +236,61 @@ func TestSeccompFilterVerdicts(t *testing.T) {
 	for _, nr := range allowed {
 		assert.Equal(t, uint32(seccompRetAllow), evalSeccomp(t, sudoFilter, arch, nr), "allow-sudo must allow syscall %d", nr)
 	}
+}
+
+func TestProtectsProcSysOnlyInAllowSudo(t *testing.T) {
+	assert.False(t, protectsProcSys(sandboxModeDefault))
+	assert.True(t, protectsProcSys(sandboxModeAllowSudo))
+	assert.False(t, protectsProcSys(sandboxModePrivileged))
+}
+
+type mountCall struct {
+	source, target, fstype string
+	flags                  uintptr
+}
+
+func TestBindReadOnly(t *testing.T) {
+	var calls []mountCall
+	rec := func(source, target, fstype string, flags uintptr, _ string) error {
+		calls = append(calls, mountCall{source, target, fstype, flags})
+		return nil
+	}
+	require.NoError(t, bindReadOnly("/proc/sys", rec))
+	require.Len(t, calls, 2)
+
+	assert.Equal(t, mountCall{"/proc/sys", "/proc/sys", "", syscall.MS_BIND | syscall.MS_REC}, calls[0])
+	assert.Equal(t, "/proc/sys", calls[1].target)
+	for _, flag := range []uintptr{syscall.MS_BIND, syscall.MS_REMOUNT, syscall.MS_RDONLY} {
+		assert.NotZero(t, calls[1].flags&flag, "remount must carry flag 0x%x", flag)
+	}
+}
+
+func TestBindReadOnlyFailsClosed(t *testing.T) {
+	failing := func(_, _, _ string, flags uintptr, _ string) error {
+		if flags&syscall.MS_REMOUNT != 0 {
+			return syscall.EPERM
+		}
+		return nil
+	}
+	err := bindReadOnly("/proc/sys", failing)
+	require.ErrorIs(t, err, ErrProtectProcSys)
+	require.ErrorIs(t, err, syscall.EPERM)
+}
+
+func TestBindReadOnlyRealMount(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root with CAP_SYS_ADMIN")
+	}
+	dir := t.TempDir()
+	if err := syscall.Mount("tmpfs", dir, "tmpfs", 0, ""); err != nil {
+		t.Skipf("mount not permitted here: %v", err)
+	}
+	t.Cleanup(func() { _ = syscall.Unmount(dir, syscall.MNT_DETACH) })
+	require.NoError(t, os.WriteFile(dir+"/knob", []byte("0"), 0o644))
+
+	require.NoError(t, bindReadOnly(dir, syscall.Mount))
+	t.Cleanup(func() { _ = syscall.Unmount(dir, syscall.MNT_DETACH) })
+
+	err := os.WriteFile(dir+"/knob", []byte("1"), 0o644)
+	require.ErrorIs(t, err, syscall.EROFS)
 }

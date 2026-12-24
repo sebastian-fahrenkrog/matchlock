@@ -158,6 +158,11 @@ func runInit() {
 	if err := mountExtraDisks(cfg.Disks); err != nil {
 		fatal(err)
 	}
+	// allow-sudo: /proc/sys read-only before guest-fused and guest-agent
+	// start; nothing after this point writes sysctls.
+	if err := guestagent.ProtectProcSys(); err != nil {
+		fatal(err)
+	}
 
 	if cfg.Workspace != "" {
 		if err := startGuestFused(guestFusedPath); err != nil {
