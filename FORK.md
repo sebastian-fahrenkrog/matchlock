@@ -732,6 +732,105 @@ und HTTPS mit der IP statt des Namens laufen an der Regel vorbei, wenn die IP se
 tut das für SSH-Ziele); ein Secret wird dort nicht eingesetzt. Dateien: `pkg/api/allow_request.go`,
 `pkg/policy/allowrequest.go`. Tests: `pkg/net/allow_request_test.go`.
 
+## Patch 18: `--allow-sudo`
+
+**Warum.** In einer Sandburg-Projekt-VM soll der Agent freie Hand haben, auch `sudo apt install` und
+`pecl install`. Die Grenze ist die VM; Host-Isolation und Netz-Gate liegen außerhalb und ändern sich
+nicht. Bisher gab es nur zwei Stufen: Standard (`no_new_privs` macht jedes setuid-Binary wirkungslos,
+`sudo` scheitert mit „effective uid is not 0“) und `--privileged`, das zusätzlich seccomp und das
+Kappen der Capabilities abschaltet. Das ist mehr als nötig.
+
+**Was.** Der Launcher im Gast (`internal/guestruntime/agent/sandbox_proc.go`) kennt drei Modi, gewählt
+über die Kernel-Kommandozeile (`matchlock.allow_sudo=1` bzw. `matchlock.privileged=1`, Letzteres gewinnt):
+
+| | Standard | `--allow-sudo` | `--privileged` |
+|---|---|---|---|
+| Bounding-Set ohne `SYS_PTRACE`, `SYS_ADMIN`, `SYS_MODULE`, `SYS_RAWIO`, `SYS_BOOT` | ja | ja | nein |
+| `no_new_privs` | ja | **nein** | nein |
+| seccomp: `process_vm_readv`, `process_vm_writev`, `ptrace`, `kexec_load`, `kexec_file_load` → `EPERM` | ja | ja | nein |
+| seccomp zusätzlich: `bpf`, `perf_event_open`, `init_module`, `finit_module`, `delete_module` → `EPERM` | nein | **ja** | nein |
+
+Alle übrigen Capabilities bleiben im Bounding-Set, also alles, was Paketverwaltung braucht (`CHOWN`,
+`DAC_OVERRIDE`, `FOWNER`, `FSETID`, `SETUID`, `SETGID`, `SETFCAP`, `SYS_CHROOT`, `MKNOD` …). Ohne
+`no_new_privs` darf seccomp nur ein Prozess mit `CAP_SYS_ADMIN` setzen; der Launcher läuft als root
+und hat sie im effektiven Set noch (das Kappen des Bounding-Sets wirkt erst beim `execve`). Root im
+Gast über `sudo` bekommt danach die Capabilities des Bounding-Sets: kein `mount` (ohne `SYS_ADMIN`),
+keine Module, kein `ptrace`, kein kexec. Die zusätzlichen seccomp-Einträge sperren, was root sonst über
+`CAP_BPF`/`CAP_PERFMON` erreichte. User-Namespaces (`unshare -U`) bleiben wie im Standard möglich.
+
+**Grenze.** Root im Gast schwächt nur die Härtung im Gast; Host-Isolation und Netz-Gate sind davon
+unberührt. Root kann im Gast die Netzkonfiguration ändern, rohe Pakete senden und Blockgeräte direkt
+beschreiben, auch das Upper-Image (siehe Patch 19).
+
+**Guest-init.** Der Modus wird im Gast ausgewertet. Ohne ein `guest-init` aus diesem Fork ignoriert der
+Gast `matchlock.allow_sudo=1` und bleibt beim Standard (`sudo` scheitert weiter). Bauen ohne Kernel- oder
+Image-Build:
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o guest-init ./cmd/guest-init
+```
+
+**Image.** Für `sudo` braucht das Image einen Eintrag wie
+`agent ALL=(ALL) NOPASSWD: ALL` in `/etc/sudoers.d/agent` (Modus 0440) und für `apt` über den MITM
+`Acquire::https::CAInfo "/etc/ssl/certs/matchlock-ca.crt";` in `/etc/apt/apt.conf.d/`.
+
+| Datei | Änderung |
+|---|---|
+| `internal/guestruntime/agent/sandbox_proc.go` | `sandboxMode`, `sandboxModeFromCmdline`, `droppedCapabilities`, `blockedSyscallsFor`, `buildSeccompFilterFor` |
+| `pkg/vm/backend.go` | `VMConfig.AllowSudo`, `GuestHardeningKernelArg` |
+| `pkg/vm/darwin/backend.go`, `pkg/vm/linux/backend.go` | Kernel-Argument über `GuestHardeningKernelArg` |
+| `pkg/api/config.go`, `pkg/sandbox/sandbox_*.go` | `Config.AllowSudo` (`allow_sudo`) bis zur VM |
+| `cmd/matchlock/cmd_run.go` | `--allow-sudo` |
+| `pkg/sdk/types.go`, `create.go`, `builder.go` | `AllowSudo`, `WithAllowSudo` |
+
+Tests: `internal/guestruntime/agent/sandbox_proc_test.go` (Modus aus der Kommandozeile, Schritte je
+Modus, Capabilities für Paketverwaltung, seccomp-Programm ausgewertet je Syscall), `pkg/vm/backend_test.go`,
+`pkg/api/config_test.go`, `pkg/sdk`.
+
+## Patch 19: Persistentes Upper-Image (`--rootfs-upper`)
+
+**Warum.** Was der Agent mit `sudo apt install` einrichtet, soll im nächsten Lauf desselben Projekts noch
+da sein. matchlock legte das beschreibbare Overlay-Upper (`upper.ext4`) bei jedem Start neu im
+Zustandsverzeichnis der VM an und löschte es am Ende.
+
+**Was.** `--rootfs-upper PFAD` (API `rootfs_upper`, SDK `RootfsUpper`/`WithRootfsUpper`):
+
+- Existiert die Datei, wird sie genommen, wie sie ist (`--disk-size` gilt dann nicht). Fehlt sie oder ist
+  sie leer, legt matchlock sie mit `O_CREAT|O_EXCL`, Modus 0600, an und formatiert sie wie bisher
+  (`formatExt4Image`, aus `createExt4Image` herausgelöst).
+- Geöffnet wird mit `O_NOFOLLOW`: ein Symlink (auch ein hängender) wird abgelehnt, ebenso alles, was
+  keine reguläre Datei ist (Verzeichnis, FIFO, Gerät).
+- Für die Laufzeit der VM hält matchlock ein exklusives `flock` auf der geöffneten Datei. Ein zweiter
+  Start mit demselben Pfad scheitert sofort mit `persistent rootfs upper is in use by another VM: <pfad>`.
+- Vor dem Start und unmittelbar vor `backend.Create` prüft matchlock, dass der Pfad noch dieselbe Datei
+  (Gerät und Inode) ist, die es gesperrt hat.
+- Bei jedem Start werden wie bisher die `guest-init`-Binaries (`prepareOverlayUpperRootfs`) und die CA
+  dieses Laufs (`injectConfigFileIntoRootfs`) frisch geschrieben. Im wiederverwendeten Image werden
+  vorher `/upper/opt`, `/upper/opt/matchlock`, `/upper/etc`, `/upper/etc/ssl`, `/upper/etc/ssl/certs`
+  zu echten Verzeichnissen gemacht (ein Symlink, eine Whiteout-Datei oder eine Datei an dieser Stelle
+  würde debugfs sonst an einen Ort schreiben lassen, den der Gast nicht sieht), und danach wird jede
+  geschriebene Datei zurückgelesen und verglichen; weicht sie ab, startet die VM nicht. Ohne Interception
+  wird eine CA aus einem früheren Lauf entfernt.
+- Aufräumen und Lifecycle-Reaping löschen die Datei nie. Sie steht nicht in `Resources.RootfsPath`
+  (nur das kurzlebige Upper steht dort), also löscht sie auch ein älteres `matchlock prune` nicht.
+
+**Grenze.** Mit `--allow-sudo` kann root im Gast das Blockgerät des Uppers direkt beschreiben. Beim
+nächsten Start liest `debugfs` auf dem Host also ein Dateisystem, das der Gast gebaut haben kann; ein
+Fehler in e2fsprogs wäre damit vom Gast aus erreichbar. Das Image gehört außerhalb jedes Ordners, den die
+VM als Mount sieht. Läuft die VM bei einem harten Abbruch von matchlock weiter, ist das `flock` schon frei.
+
+| Datei | Änderung |
+|---|---|
+| `pkg/sandbox/upper_disk.go` | `upperDisk`: `acquireUpperDisk`, `openNoFollow`, `flock`, `verify`, `release`, `refreshRuntimeFiles`, `pinRootfsDirs`, `checkRuntimeFiles` |
+| `pkg/sandbox/rootfs.go` | `formatExt4Image`, `removeFileFromRootfs` |
+| `pkg/sandbox/sandbox_darwin.go`, `sandbox_linux.go` | Upper über `upperDisk`, `RootfsPath` nur für das kurzlebige Image |
+| `pkg/sandbox/errors.go` | `ErrRootfsUpper*` |
+| `pkg/api/config.go`, `cmd/matchlock/cmd_run.go`, `pkg/sdk` | `RootfsUpper`, `--rootfs-upper`, `WithRootfsUpper` |
+
+Tests: `pkg/sandbox/upper_disk_test.go` (anlegen, wiederverwenden, Sperre gegen zweite VM, Symlink und
+Nicht-Datei abgelehnt, Austausch erkannt, vom Gast veränderte Init/CA und Symlink auf `/opt/matchlock`
+ersetzt, alte CA entfernt), unter macOS und Linux.
+
 ## Installation
 
 ```bash
