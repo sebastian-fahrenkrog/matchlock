@@ -231,6 +231,9 @@ func (b *DarwinBackend) buildKernelArgs(config *vm.VMConfig) string {
 			strings.Join(lowerFS, ","),
 			upperDev,
 		)
+		if config.OverlayUpperPersistent {
+			diskArgs += " matchlock.overlay.persistent=1"
+		}
 	}
 	for _, disk := range config.ExtraDisks {
 		dev := fmt.Sprintf("vd%c", devLetter)

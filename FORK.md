@@ -760,7 +760,7 @@ keine Module, kein `ptrace`, kein kexec. Die zusätzlichen seccomp-Einträge spe
 
 **Grenze.** Root im Gast schwächt nur die Härtung im Gast; Host-Isolation und Netz-Gate sind davon
 unberührt. Root kann im Gast die Netzkonfiguration ändern, rohe Pakete senden und Blockgeräte direkt
-beschreiben, auch das Upper-Image (siehe Patch 19).
+beschreiben, auch das Upper-Image; der Host liest es deshalb nie (siehe Patch 19).
 
 **Guest-init.** Der Modus wird im Gast ausgewertet. Ohne ein `guest-init` aus diesem Fork ignoriert der
 Gast `matchlock.allow_sudo=1` und bleibt beim Standard (`sudo` scheitert weiter). Bauen ohne Kernel- oder
@@ -793,43 +793,71 @@ Modus, Capabilities für Paketverwaltung, seccomp-Programm ausgewertet je Syscal
 da sein. matchlock legte das beschreibbare Overlay-Upper (`upper.ext4`) bei jedem Start neu im
 Zustandsverzeichnis der VM an und löschte es am Ende.
 
+**Grundsatz.** Durch die Sandbox darf auf dem Host nichts passieren. Mit `--allow-sudo` (Patch 18) kann
+root im Gast das Blockgerät des Uppers roh beschreiben, ein wiederverwendetes Image ist also vom Gast
+gebaut. Deshalb liest und schreibt der Host das Dateisystem darin nie: kein `debugfs`, kein `e2fsck`, kein
+`mount`, kein `mke2fs` auf eine vorhandene Datei. Er reicht die Datei nur als Blockgerät an die VM durch.
+
 **Was.** `--rootfs-upper PFAD` (API `rootfs_upper`, SDK `RootfsUpper`/`WithRootfsUpper`):
 
-- Existiert die Datei, wird sie genommen, wie sie ist (`--disk-size` gilt dann nicht). Fehlt sie oder ist
-  sie leer, legt matchlock sie mit `O_CREAT|O_EXCL`, Modus 0600, an und formatiert sie wie bisher
-  (`formatExt4Image`, aus `createExt4Image` herausgelöst).
+- Fehlt die Datei, legt matchlock sie mit `O_CREAT|O_EXCL`, Modus 0600, an und formatiert sie
+  (`formatExt4Image`, aus `createExt4Image` herausgelöst). Nur diese frisch angelegte Datei wird je
+  formatiert. Eine vorhandene wird genommen, wie sie ist (`--disk-size` gilt dann nicht); eine vorhandene
+  leere Datei wird abgelehnt (`persistent rootfs upper exists but is empty`), statt sie zu formatieren.
 - Geöffnet wird mit `O_NOFOLLOW`: ein Symlink (auch ein hängender) wird abgelehnt, ebenso alles, was
   keine reguläre Datei ist (Verzeichnis, FIFO, Gerät).
 - Für die Laufzeit der VM hält matchlock ein exklusives `flock` auf der geöffneten Datei. Ein zweiter
   Start mit demselben Pfad scheitert sofort mit `persistent rootfs upper is in use by another VM: <pfad>`.
-- Vor dem Start und unmittelbar vor `backend.Create` prüft matchlock, dass der Pfad noch dieselbe Datei
+- Nach dem Öffnen und unmittelbar vor `backend.Create` prüft matchlock, dass der Pfad noch dieselbe Datei
   (Gerät und Inode) ist, die es gesperrt hat.
-- Bei jedem Start werden wie bisher die `guest-init`-Binaries (`prepareOverlayUpperRootfs`) und die CA
-  dieses Laufs (`injectConfigFileIntoRootfs`) frisch geschrieben. Im wiederverwendeten Image werden
-  vorher `/upper/opt`, `/upper/opt/matchlock`, `/upper/etc`, `/upper/etc/ssl`, `/upper/etc/ssl/certs`
-  zu echten Verzeichnissen gemacht (ein Symlink, eine Whiteout-Datei oder eine Datei an dieser Stelle
-  würde debugfs sonst an einen Ort schreiben lassen, den der Gast nicht sieht), und danach wird jede
-  geschriebene Datei zurückgelesen und verglichen; weicht sie ab, startet die VM nicht. Ohne Interception
-  wird eine CA aus einem früheren Lauf entfernt.
 - Aufräumen und Lifecycle-Reaping löschen die Datei nie. Sie steht nicht in `Resources.RootfsPath`
   (nur das kurzlebige Upper steht dort), also löscht sie auch ein älteres `matchlock prune` nicht.
 
-**Grenze.** Mit `--allow-sudo` kann root im Gast das Blockgerät des Uppers direkt beschreiben. Beim
-nächsten Start liest `debugfs` auf dem Host also ein Dateisystem, das der Gast gebaut haben kann; ein
-Fehler in e2fsprogs wäre damit vom Gast aus erreichbar. Das Image gehört außerhalb jedes Ordners, den die
-VM als Mount sieht. Läuft die VM bei einem harten Abbruch von matchlock weiter, ist das `flock` schon frei.
+**Frisches guest-init und CA, ohne das Upper anzufassen.** Der Boot lädt nichts aus dem Upper: Der
+Kernel startet mit `root=/dev/vda init=/init` von der Bootstrap-Disk, die der Host bei jedem Start neu
+anlegt und danach nur löscht, nie liest. Dieses `/init` ist `guest-init` als PID 1. Erst nach dem
+Overlay-Mount und `pivot_root` startet PID 1 Programme aus dem gemischten Root (`/opt/matchlock/guest-fused`,
+`/opt/matchlock/guest-agent`). Mit `matchlock.overlay.persistent=1` auf der Kernel-Kommandozeile:
+
+1. Vor dem Overlay-Mount liest PID 1 sein eigenes Binary (`/proc/self/exe`) und die CA dieses Laufs von der
+   Bootstrap-Disk (`/matchlock/ca.crt`, vom Host dort abgelegt) in den Speicher.
+2. Direkt nach `pivot_root`, bevor irgendein Gast-Prozess läuft, schreibt es `guest-init`, `guest-agent`,
+   `guest-fused` nach `/opt/matchlock/` und die CA nach `/etc/ssl/certs/matchlock-ca.crt`. Ohne
+   Interception entfernt es eine CA aus einem früheren Lauf.
+3. Jeder Pfad wird Element für Element mit `openat2` (`RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS|RESOLVE_NO_XDEV`)
+   aufgelöst. Ein Verzeichnis, das der Gast durch einen Symlink oder eine Datei ersetzt hat, wird entfernt
+   und neu angelegt. Die Datei entsteht unter einem temporären Namen (`O_CREAT|O_EXCL|O_NOFOLLOW`, Besitzer
+   root) und wird per `renameat` über das Ziel gelegt: ein Symlink, eine Datei oder ein leeres Verzeichnis
+   dort wird ersetzt, nie durchschrieben. Ein nicht leeres Verzeichnis am Zielpfad bricht den Boot ab.
+
+Ohne `--rootfs-upper` bleibt alles wie bisher (der Host schreibt guest-init und CA ins frische Upper).
+
+**Guest-init.** `matchlock.overlay.persistent=1` versteht nur das `guest-init` dieses Forks. Ein älteres
+bootet ein neues persistentes Upper nicht (`/opt/matchlock/guest-agent` fehlt) und würde in einem
+wiederverwendeten die Binaries aus dem Upper starten, also nie mit `--rootfs-upper` kombinieren. Bauen wie
+in Patch 18 beschrieben.
+
+**Grenze.** Der Gast-Kernel parst das Upper beim Mount; das ist Sache der VM. Root im Gast kann den
+Bootstrap-Datenträger unter `/.old-root` während des Laufs ändern; der Host liest ihn danach nicht, er löscht
+ihn. Läuft die VM bei einem harten Abbruch von matchlock weiter, ist das `flock` schon frei. Das Image gehört
+außerhalb jedes Ordners, den die VM als Mount sieht.
 
 | Datei | Änderung |
 |---|---|
-| `pkg/sandbox/upper_disk.go` | `upperDisk`: `acquireUpperDisk`, `openNoFollow`, `flock`, `verify`, `release`, `refreshRuntimeFiles`, `pinRootfsDirs`, `checkRuntimeFiles` |
-| `pkg/sandbox/rootfs.go` | `formatExt4Image`, `removeFileFromRootfs` |
-| `pkg/sandbox/sandbox_darwin.go`, `sandbox_linux.go` | Upper über `upperDisk`, `RootfsPath` nur für das kurzlebige Image |
+| `pkg/sandbox/upper_disk.go` | `upperDisk`: `acquireUpperDisk`, `openNoFollow`, `flock`, `verify`, `release`, `refreshRuntimeFiles` (persistent: CA auf die Bootstrap-Disk, Upper unberührt) |
+| `pkg/sandbox/rootfs.go` | `formatExt4Image` |
+| `pkg/sandbox/sandbox_darwin.go`, `sandbox_linux.go` | Upper über `upperDisk`, `RootfsPath` nur für das kurzlebige Image, `OverlayUpperPersistent` |
 | `pkg/sandbox/errors.go` | `ErrRootfsUpper*` |
+| `pkg/vm/backend.go`, `pkg/vm/darwin/backend.go`, `pkg/vm/linux/backend.go` | `VMConfig.OverlayUpperPersistent` → `matchlock.overlay.persistent=1` |
+| `cmd/guest-init/main.go`, `runtime_install.go` | Kommandozeilen-Flag, `readRuntimePayload`, `installRuntimePayload`, `replaceFileBeneath` |
 | `pkg/api/config.go`, `cmd/matchlock/cmd_run.go`, `pkg/sdk` | `RootfsUpper`, `--rootfs-upper`, `WithRootfsUpper` |
 
-Tests: `pkg/sandbox/upper_disk_test.go` (anlegen, wiederverwenden, Sperre gegen zweite VM, Symlink und
-Nicht-Datei abgelehnt, Austausch erkannt, vom Gast veränderte Init/CA und Symlink auf `/opt/matchlock`
-ersetzt, alte CA entfernt), unter macOS und Linux.
+Tests: `pkg/sandbox/upper_disk_test.go` (anlegen, wiederverwenden, ein vorhandenes Image bleibt Byte für
+Byte unverändert, auch wenn es kein Dateisystem ist; CA landet auf der Bootstrap-Disk; leere vorhandene
+Datei abgelehnt; Sperre gegen zweite VM; Symlink und Nicht-Datei abgelehnt; Austausch erkannt), unter macOS
+und Linux. `cmd/guest-init/runtime_install_test.go` (Symlink auf `/opt/matchlock` nach außen, Symlink
+als Zieldatei, Datei statt Verzeichnis, nicht leeres Verzeichnis, alte CA entfernt, kein Schreiben durch
+einen Symlink), `pkg/vm/darwin/kernel_args_test.go`.
 
 ## Installation
 

@@ -199,7 +199,7 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 	if caPool != nil {
 		caCertPEM = caPool.CACertPEM()
 	}
-	if err := upper.refreshRuntimeFiles(caCertPEM); err != nil {
+	if err := upper.refreshRuntimeFiles(bootstrapRootfsPath, caCertPEM); err != nil {
 		releaseSubnet()
 		stateMgr.Unregister(id)
 		return nil, err
@@ -227,31 +227,32 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 	}
 
 	vmConfig := &vm.VMConfig{
-		ID:                  id,
-		KernelPath:          kernelPath,
-		RootfsPath:          bootstrapRootfsPath,
-		OverlayEnabled:      true,
-		OverlayLowerPaths:   rootfsPaths,
-		OverlayLowerFSTypes: rootfsFSTypes,
-		OverlayUpperPath:    upperRootfsPath,
-		CPUs:                config.Resources.CPUs,
-		MemoryMB:            config.Resources.MemoryMB,
-		SocketPath:          stateMgr.SocketPath(id) + ".sock",
-		LogPath:             stateMgr.LogPath(id),
-		GatewayIP:           gatewayIP,
-		GuestIP:             guestIP,
-		SubnetCIDR:          subnetCIDR,
-		Workspace:           workspace,
-		UseInterception:     needsInterception,
-		Privileged:          config.Privileged,
-		AllowSudo:           config.AllowSudo,
-		PrebuiltRootfs:      bootstrapRootfsPath,
-		ExtraDisks:          extraDisks,
-		DNSServers:          config.Network.GetDNSServers(),
-		Hostname:            hostname,
-		AddHosts:            config.Network.AddHosts,
-		MTU:                 config.Network.GetMTU(),
-		NoNetwork:           noNetwork,
+		ID:                     id,
+		KernelPath:             kernelPath,
+		RootfsPath:             bootstrapRootfsPath,
+		OverlayEnabled:         true,
+		OverlayLowerPaths:      rootfsPaths,
+		OverlayLowerFSTypes:    rootfsFSTypes,
+		OverlayUpperPath:       upperRootfsPath,
+		OverlayUpperPersistent: upper.persistent,
+		CPUs:                   config.Resources.CPUs,
+		MemoryMB:               config.Resources.MemoryMB,
+		SocketPath:             stateMgr.SocketPath(id) + ".sock",
+		LogPath:                stateMgr.LogPath(id),
+		GatewayIP:              gatewayIP,
+		GuestIP:                guestIP,
+		SubnetCIDR:             subnetCIDR,
+		Workspace:              workspace,
+		UseInterception:        needsInterception,
+		Privileged:             config.Privileged,
+		AllowSudo:              config.AllowSudo,
+		PrebuiltRootfs:         bootstrapRootfsPath,
+		ExtraDisks:             extraDisks,
+		DNSServers:             config.Network.GetDNSServers(),
+		Hostname:               hostname,
+		AddHosts:               config.Network.AddHosts,
+		MTU:                    config.Network.GetMTU(),
+		NoNetwork:              noNetwork,
 	}
 	_ = lifecycleStore.SetResource(func(r *lifecycle.Resources) {
 		r.VsockPath = stateMgr.Dir(id) + "/vsock.sock"

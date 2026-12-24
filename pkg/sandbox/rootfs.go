@@ -56,17 +56,6 @@ func formatExt4Image(path string) error {
 	return nil
 }
 
-// removeFileFromRootfs deletes a file from an ext4 image; a missing file is
-// not an error (debugfs reports it and carries on).
-func removeFileFromRootfs(rootfsPath, guestPath string) error {
-	cmd := exec.Command("debugfs", "-w", rootfsPath)
-	cmd.Stdin = strings.NewReader(fmt.Sprintf("rm %s\n", guestPath))
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return errx.With(ErrDebugfs, " remove %s: %w: %s", guestPath, err, output)
-	}
-	return nil
-}
-
 func createBootstrapRootfs(path string) error {
 	if err := createExt4Image(path, defaultBootstrapRootfsMB); err != nil {
 		return errx.Wrap(ErrPrepareBootstrapRoot, err)

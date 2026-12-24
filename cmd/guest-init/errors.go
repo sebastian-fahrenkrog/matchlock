@@ -23,4 +23,5 @@ var (
 	ErrWorkspaceMount     = errors.New("check workspace mount")
 	ErrWorkspaceMountWait = errors.New("workspace mount timeout")
 	ErrExecGuestAgent     = errors.New("exec guest-agent")
+	ErrRuntimeInstall     = errors.New("install runtime into persistent upper")
 )

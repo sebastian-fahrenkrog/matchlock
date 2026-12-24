@@ -84,6 +84,9 @@ type overlayBootConfig struct {
 	LowerDevices []string
 	LowerFSTypes []string
 	UpperDevice  string
+	// Persistent marks an upper image that survives runs (--rootfs-upper).
+	// The host writes nothing into it; PID 1 installs the runtime itself.
+	Persistent bool
 }
 
 func main() {
@@ -115,10 +118,25 @@ func runInit() {
 	if err != nil {
 		fatal(err)
 	}
+	var payload *runtimePayload
+	if cfg.Overlay.Enabled && cfg.Overlay.Persistent {
+		// Read while / is still the host-written bootstrap disk.
+		payload, err = readRuntimePayload("/proc/self/exe", bootstrapCACertPath)
+		if err != nil {
+			fatal(err)
+		}
+	}
 	if cfg.Overlay.Enabled {
 		if err := setupOverlayRoot(cfg.Overlay); err != nil {
 			fatal(err)
 		}
+	}
+	if payload != nil {
+		// Before any guest process runs: fresh guest-init/agent/fused and CA.
+		if err := installRuntimePayload("/", payload); err != nil {
+			fatal(err)
+		}
+		payload = nil
 	}
 	prepareBaseFilesystems()
 
@@ -256,6 +274,10 @@ func parseBootConfig(cmdlinePath string) (*bootConfig, error) {
 				}
 			}
 			cfg.Overlay.Enabled = true
+
+		case strings.HasPrefix(field, "matchlock.overlay.persistent="):
+			v := strings.TrimPrefix(field, "matchlock.overlay.persistent=")
+			cfg.Overlay.Persistent = v == "1" || strings.EqualFold(v, "true")
 
 		case strings.HasPrefix(field, "matchlock.overlay.upper="):
 			cfg.Overlay.UpperDevice = strings.TrimPrefix(field, "matchlock.overlay.upper=")

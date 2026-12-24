@@ -3,14 +3,9 @@
 package sandbox
 
 import (
-	"bytes"
-	"crypto/sha256"
 	"errors"
-	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 	"sync"
 	"syscall"
 
@@ -20,27 +15,10 @@ import (
 // guestCACertPath is where the per-run interception CA lives in the upper image.
 const guestCACertPath = "/upper/etc/ssl/certs/matchlock-ca.crt"
 
-// guestRuntimeBinaries are the copies of guest-init prepareOverlayUpperRootfs
-// writes into the upper image.
-var guestRuntimeBinaries = []string{
-	"/upper/init",
-	"/upper/opt/matchlock/guest-init",
-	"/upper/opt/matchlock/guest-agent",
-	"/upper/opt/matchlock/guest-fused",
-}
-
-// persistentUpperDirs are the directories the runtime files live in. In a
-// reused image the guest (as root) may have turned one into a symlink, a
-// whiteout or a file, so that debugfs writes the fresh file somewhere the
-// guest does not look. debugfs' rm refuses directories, so "rm, mkdir" leaves
-// a real directory alone and replaces anything else with one.
-var persistentUpperDirs = []string{
-	"/upper/opt",
-	"/upper/opt/matchlock",
-	"/upper/etc",
-	"/upper/etc/ssl",
-	"/upper/etc/ssl/certs",
-}
+// bootstrapCACertGuestPath is where the CA goes on the bootstrap disk when the
+// upper is persistent. guest-init reads it from there before mounting the
+// overlay (cmd/guest-init, bootstrapCACertPath).
+const bootstrapCACertGuestPath = "/matchlock/ca.crt"
 
 // upperDisk is the writable overlay upper image of one VM.
 //
@@ -49,6 +27,12 @@ var persistentUpperDirs = []string{
 // the image survives the VM: release never deletes it, and an exclusive flock
 // on an open handle keeps a second VM from attaching the same image while
 // this one runs.
+//
+// The host never reads or writes the filesystem inside a persistent image:
+// the guest may have crafted it, and parsing it (debugfs, e2fsck, mount)
+// would expose the host's ext4 code to the guest. The image is only created
+// and formatted when this call created it, then passed through as a block
+// device. Fresh runtime files reach the guest over the bootstrap disk.
 type upperDisk struct {
 	path       string
 	persistent bool
@@ -112,9 +96,13 @@ func openPersistentUpper(path string, sizeMB int64) (*upperDisk, error) {
 		u.dev, u.ino = uint64(st.Dev), uint64(st.Ino) //nolint:unconvert // Dev is int32 on darwin
 	}
 
-	// A new file, or an empty one created ahead of time, gets a filesystem.
-	// An existing image is used as it is, whatever its size.
-	if created || info.Size() == 0 {
+	// Only a file this call created gets a filesystem. An existing image is
+	// used as it is, whatever its size; it is never formatted, probed or
+	// checked, because its content may come from the guest.
+	if !created && info.Size() == 0 {
+		return fail(errx.With(ErrRootfsUpperEmpty, ": %s (remove it so matchlock can create it)", absPath))
+	}
+	if created {
 		if err := f.Truncate(sizeMB * 1024 * 1024); err != nil {
 			return fail(errx.With(ErrCreateRootfs, ": truncate %s: %w", absPath, err))
 		}
@@ -204,22 +192,24 @@ func (u *upperDisk) release() error {
 	return err
 }
 
-// refreshRuntimeFiles writes what must never come from a previous run into
-// the upper image: fresh guest-init binaries and, when interception is on,
-// this run's CA certificate. Without interception a CA left by an earlier run
-// is removed, so the guest never trusts a stale one.
+// refreshRuntimeFiles gets what must never come from a previous run to the
+// guest: fresh guest-init binaries and, when interception is on, this run's
+// CA certificate.
 //
-// For a reused image the parent directories are pinned first and every file
-// is read back and compared afterwards, failing closed if the guest found a
-// way to keep its own copy.
-func (u *upperDisk) refreshRuntimeFiles(caCertPEM []byte) error {
+// The ephemeral upper is fresh, so the files go into it as before. A
+// persistent upper is not touched at all: the CA goes onto the bootstrap disk
+// (host-created on every start, never read back), and guest-init, which runs
+// from that disk as PID 1, installs itself and the CA into the merged root
+// before any guest process starts (kernel argument
+// matchlock.overlay.persistent=1). Without a CA guest-init removes a stale one.
+func (u *upperDisk) refreshRuntimeFiles(bootstrapPath string, caCertPEM []byte) error {
 	if u.persistent {
-		if err := u.verify(); err != nil {
-			return err
+		if caCertPEM != nil {
+			if err := injectConfigFileIntoRootfs(bootstrapPath, bootstrapCACertGuestPath, caCertPEM); err != nil {
+				return errx.Wrap(ErrInjectCACert, err)
+			}
 		}
-		if err := pinRootfsDirs(u.path, persistentUpperDirs); err != nil {
-			return errx.Wrap(ErrPrepareRootfs, err)
-		}
+		return u.verify()
 	}
 	if err := prepareOverlayUpperRootfs(u.path); err != nil {
 		return errx.Wrap(ErrPrepareRootfs, err)
@@ -228,73 +218,6 @@ func (u *upperDisk) refreshRuntimeFiles(caCertPEM []byte) error {
 		if err := injectConfigFileIntoRootfs(u.path, guestCACertPath, caCertPEM); err != nil {
 			return errx.Wrap(ErrInjectCACert, err)
 		}
-	} else if u.persistent {
-		if err := removeFileFromRootfs(u.path, guestCACertPath); err != nil {
-			return errx.Wrap(ErrInjectCACert, err)
-		}
-	}
-	if !u.persistent {
-		return nil
-	}
-	if err := u.checkRuntimeFiles(caCertPEM); err != nil {
-		return err
-	}
-	return u.verify()
-}
-
-// checkRuntimeFiles reads the runtime files back out of the image and compares
-// them with what was written.
-func (u *upperDisk) checkRuntimeFiles(caCertPEM []byte) error {
-	guestInit, err := os.ReadFile(DefaultGuestInitPath())
-	if err != nil {
-		return errx.With(ErrGuestInit, ": %w", err)
-	}
-	want := sha256.Sum256(guestInit)
-	for _, guestPath := range guestRuntimeBinaries {
-		got, err := catRootfsFile(u.path, guestPath)
-		if err != nil {
-			return err
-		}
-		if sha256.Sum256(got) != want {
-			return errx.With(ErrRootfsUpperTampered, ": %s in %s", guestPath, u.path)
-		}
-	}
-	if caCertPEM != nil {
-		got, err := catRootfsFile(u.path, guestCACertPath)
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(got, caCertPEM) {
-			return errx.With(ErrRootfsUpperTampered, ": %s in %s", guestCACertPath, u.path)
-		}
 	}
 	return nil
-}
-
-// pinRootfsDirs makes every listed path a real directory (see
-// persistentUpperDirs). Parents must come before children.
-func pinRootfsDirs(rootfsPath string, dirs []string) error {
-	var commands []string
-	for _, dir := range dirs {
-		commands = append(commands, fmt.Sprintf("rm %s", dir), fmt.Sprintf("mkdir %s", dir))
-	}
-	cmd := exec.Command("debugfs", "-w", rootfsPath)
-	cmd.Stdin = strings.NewReader(strings.Join(commands, "\n"))
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return errx.With(ErrDebugfs, " pin directories: %w: %s", err, output)
-	}
-	return nil
-}
-
-// catRootfsFile returns a file's content from an ext4 image. debugfs does not
-// follow a symlink in the last component, so a link reads as its target text.
-func catRootfsFile(rootfsPath, guestPath string) ([]byte, error) {
-	cmd := exec.Command("debugfs", "-R", "cat "+guestPath, rootfsPath)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, errx.With(ErrDebugfs, " cat %s: %w: %s", guestPath, err, stderr.Bytes())
-	}
-	return stdout.Bytes(), nil
 }

@@ -182,7 +182,7 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 	}
 	// Fresh guest-init binaries and CA cert into the writable upper on every
 	// start, persistent or not, so the guest cannot keep a modified init or CA.
-	if err := upper.refreshRuntimeFiles(caCertPEM); err != nil {
+	if err := upper.refreshRuntimeFiles(bootstrapRootfsPath, caCertPEM); err != nil {
 		cleanupRootDisks()
 		stateMgr.Unregister(id)
 		return nil, err
@@ -262,31 +262,32 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 	}
 
 	vmConfig := &vm.VMConfig{
-		ID:                  id,
-		KernelPath:          kernelPath,
-		RootfsPath:          bootstrapRootfsPath,
-		OverlayEnabled:      true,
-		OverlayLowerPaths:   opts.RootfsPaths,
-		OverlayLowerFSTypes: rootfsFSTypes,
-		OverlayUpperPath:    upperRootfsPath,
-		CPUs:                config.Resources.CPUs,
-		MemoryMB:            config.Resources.MemoryMB,
-		SocketPath:          stateMgr.SocketPath(id) + ".sock",
-		LogPath:             stateMgr.LogPath(id),
-		VsockCID:            3,
-		VsockPath:           stateMgr.Dir(id) + "/vsock.sock",
-		GatewayIP:           gatewayIP,
-		GuestIP:             guestIP,
-		SubnetCIDR:          subnetCIDR,
-		Workspace:           workspace,
-		Privileged:          config.Privileged,
-		AllowSudo:           config.AllowSudo,
-		ExtraDisks:          extraDisks,
-		DNSServers:          config.Network.GetDNSServers(),
-		Hostname:            hostname,
-		AddHosts:            config.Network.AddHosts,
-		MTU:                 config.Network.GetMTU(),
-		NoNetwork:           noNetwork,
+		ID:                     id,
+		KernelPath:             kernelPath,
+		RootfsPath:             bootstrapRootfsPath,
+		OverlayEnabled:         true,
+		OverlayLowerPaths:      opts.RootfsPaths,
+		OverlayLowerFSTypes:    rootfsFSTypes,
+		OverlayUpperPath:       upperRootfsPath,
+		OverlayUpperPersistent: upper.persistent,
+		CPUs:                   config.Resources.CPUs,
+		MemoryMB:               config.Resources.MemoryMB,
+		SocketPath:             stateMgr.SocketPath(id) + ".sock",
+		LogPath:                stateMgr.LogPath(id),
+		VsockCID:               3,
+		VsockPath:              stateMgr.Dir(id) + "/vsock.sock",
+		GatewayIP:              gatewayIP,
+		GuestIP:                guestIP,
+		SubnetCIDR:             subnetCIDR,
+		Workspace:              workspace,
+		Privileged:             config.Privileged,
+		AllowSudo:              config.AllowSudo,
+		ExtraDisks:             extraDisks,
+		DNSServers:             config.Network.GetDNSServers(),
+		Hostname:               hostname,
+		AddHosts:               config.Network.AddHosts,
+		MTU:                    config.Network.GetMTU(),
+		NoNetwork:              noNetwork,
 	}
 
 	if err := upper.verify(); err != nil {

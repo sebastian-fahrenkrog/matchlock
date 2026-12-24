@@ -49,6 +49,10 @@ type VMConfig struct {
 	NoNetwork           bool                // Disable guest network interface entirely
 	PrebuiltRootfs      string              // Pre-prepared rootfs path (skips internal copy if set)
 	ExtraDisks          []DiskConfig        // Additional block devices to attach
+
+	// OverlayUpperPersistent marks an upper that survives runs (--rootfs-upper).
+	// The host writes nothing into it; guest-init installs its own runtime.
+	OverlayUpperPersistent bool
 }
 
 type Backend interface {

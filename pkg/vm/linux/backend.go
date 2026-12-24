@@ -325,6 +325,9 @@ func (m *LinuxMachine) generateFirecrackerConfig() []byte {
 				strings.Join(lowerFS, ","),
 				upperDev,
 			)
+			if m.config.OverlayUpperPersistent {
+				kernelArgs += " matchlock.overlay.persistent=1"
+			}
 		}
 		for _, disk := range m.config.ExtraDisks {
 			dev := fmt.Sprintf("vd%c", devLetter)

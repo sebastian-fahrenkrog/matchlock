@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"crypto/sha256"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,14 +30,6 @@ func fakeGuestInit(t *testing.T, content string) {
 	guestInit := filepath.Join(t.TempDir(), "guest-init")
 	require.NoError(t, os.WriteFile(guestInit, []byte(content), 0o755))
 	t.Setenv("MATCHLOCK_GUEST_INIT", guestInit)
-}
-
-func debugfsWrite(t *testing.T, rootfs string, commands ...string) {
-	t.Helper()
-	cmd := exec.Command("debugfs", "-w", rootfs)
-	cmd.Stdin = strings.NewReader(strings.Join(commands, "\n"))
-	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, "debugfs: %s", out)
 }
 
 func TestUpperDiskEphemeralIsRemovedOnRelease(t *testing.T) {
@@ -98,18 +91,47 @@ func TestUpperDiskPersistentSurvivesReleaseAndIsReused(t *testing.T) {
 	assert.Equal(t, int64(16*1024*1024), info.Size())
 }
 
-func TestUpperDiskPersistentEmptyFileIsFormatted(t *testing.T) {
-	requireE2fsprogs(t)
+func TestUpperDiskPersistentEmptyExistingFileIsRefused(t *testing.T) {
 	persistent := filepath.Join(t.TempDir(), "upper.ext4")
 	require.NoError(t, os.WriteFile(persistent, nil, 0o600))
+
+	_, err := acquireUpperDisk("", persistent, 16)
+	require.ErrorIs(t, err, ErrRootfsUpperEmpty)
+	info, statErr := os.Stat(persistent)
+	require.NoError(t, statErr)
+	assert.Zero(t, info.Size(), "a file matchlock did not create is never formatted")
+}
+
+func TestUpperDiskPersistentExistingImageIsNotTouched(t *testing.T) {
+	// The host must not parse or write a reused image: its bytes may come
+	// from the guest. Garbage that is no filesystem at all must pass through
+	// unchanged, and must not trip a probe.
+	fakeGuestInit(t, "fresh-guest-init")
+	dir := t.TempDir()
+	persistent := filepath.Join(dir, "upper.ext4")
+	garbage := []byte(strings.Repeat("guest-crafted\x00", 4096))
+	require.NoError(t, os.WriteFile(persistent, garbage, 0o600))
+	before := sha256.Sum256(garbage)
+
+	bootstrap := filepath.Join(dir, "bootstrap.ext4")
+	if hasDebugfs() && hasMkfsExt4() {
+		bootstrap = createTestExt4(t, 10)
+	}
 
 	u, err := acquireUpperDisk("", persistent, 16)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = u.release() })
+	if hasDebugfs() && hasMkfsExt4() {
+		require.NoError(t, u.refreshRuntimeFiles(bootstrap, []byte("ca-pem")))
+		assert.Equal(t, "ca-pem", debugfsCat(t, bootstrap, bootstrapCACertGuestPath), "CA goes onto the bootstrap disk")
+	} else {
+		require.NoError(t, u.refreshRuntimeFiles(bootstrap, nil))
+	}
+	require.NoError(t, u.release())
 
-	out, err := debugfsStatOutput(persistent, "/")
+	after, err := os.ReadFile(persistent)
 	require.NoError(t, err)
-	assert.Contains(t, out, "Type: directory")
+	assert.Equal(t, before, sha256.Sum256(after), "persistent upper must be byte-for-byte unchanged")
 }
 
 func TestUpperDiskPersistentSecondVMIsRefused(t *testing.T) {
@@ -185,61 +207,22 @@ func TestUpperDiskVerifyDetectsReplacement(t *testing.T) {
 	require.ErrorIs(t, u.verify(), ErrRootfsUpperSymlink)
 }
 
-func TestUpperDiskRefreshReplacesGuestModifiedRuntime(t *testing.T) {
+func TestUpperDiskPersistentRefreshWithoutCALeavesBootstrapAlone(t *testing.T) {
 	requireE2fsprogs(t)
-	fakeGuestInit(t, "fresh-guest-init")
 	persistent := filepath.Join(t.TempDir(), "upper.ext4")
-
-	u, err := acquireUpperDisk("", persistent, 16)
-	require.NoError(t, err)
-	require.NoError(t, u.refreshRuntimeFiles([]byte("ca-run-1")))
-	require.NoError(t, u.release())
-
-	// What a root guest could leave behind: a modified init, a modified CA,
-	// and /opt/matchlock swapped for a symlink to a directory it controls.
-	evil := writeHostFile(t, "evil-init")
-	debugfsWrite(t, persistent,
-		"rm /upper/init",
-		"write "+evil+" /upper/init",
-		"rm /upper/etc/ssl/certs/matchlock-ca.crt",
-		"write "+evil+" /upper/etc/ssl/certs/matchlock-ca.crt",
-		"mkdir /upper/evil",
-		"write "+evil+" /upper/evil/guest-init",
-		"rm /upper/opt/matchlock/guest-init",
-		"rm /upper/opt/matchlock/guest-agent",
-		"rm /upper/opt/matchlock/guest-fused",
-		"rmdir /upper/opt/matchlock",
-		"symlink /upper/opt/matchlock /upper/evil",
-	)
-
-	u2, err := acquireUpperDisk("", persistent, 16)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = u2.release() })
-	require.NoError(t, u2.refreshRuntimeFiles([]byte("ca-run-2")))
-
-	for _, p := range guestRuntimeBinaries {
-		assert.Equal(t, "fresh-guest-init", debugfsCat(t, persistent, p), p)
-	}
-	assert.Equal(t, "ca-run-2", debugfsCat(t, persistent, guestCACertPath))
-	out, err := debugfsStatOutput(persistent, "/upper/opt/matchlock")
-	require.NoError(t, err)
-	assert.Contains(t, out, "Type: directory", "symlink must be replaced by a real directory")
-}
-
-func TestUpperDiskRefreshWithoutInterceptionRemovesStaleCA(t *testing.T) {
-	requireE2fsprogs(t)
-	fakeGuestInit(t, "fresh-guest-init")
-	persistent := filepath.Join(t.TempDir(), "upper.ext4")
+	bootstrap := createTestExt4(t, 10)
 
 	u, err := acquireUpperDisk("", persistent, 16)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = u.release() })
-	require.NoError(t, u.refreshRuntimeFiles([]byte("ca-run-1")))
-	require.NoError(t, u.refreshRuntimeFiles(nil))
+	require.NoError(t, u.refreshRuntimeFiles(bootstrap, nil))
 
-	out, err := debugfsStatOutput(persistent, guestCACertPath)
+	out, err := debugfsStatOutput(bootstrap, bootstrapCACertGuestPath)
 	require.NoError(t, err)
-	assert.Contains(t, out, "File not found")
+	assert.Contains(t, out, "File not found", "no CA on the bootstrap disk means guest-init removes a stale one")
+	out, err = debugfsStatOutput(persistent, "/upper")
+	require.NoError(t, err)
+	assert.Contains(t, out, "File not found", "the host writes nothing into a persistent upper, not even on first use")
 }
 
 func TestUpperDiskRefreshEphemeralKeepsDefaultBehaviour(t *testing.T) {
@@ -250,14 +233,8 @@ func TestUpperDiskRefreshEphemeralKeepsDefaultBehaviour(t *testing.T) {
 	u, err := acquireUpperDisk(path, "", 16)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = u.release() })
-	require.NoError(t, u.refreshRuntimeFiles([]byte("ca")))
+	bootstrap := createTestExt4(t, 10)
+	require.NoError(t, u.refreshRuntimeFiles(bootstrap, []byte("ca")))
 	assert.Equal(t, "fresh-guest-init", debugfsCat(t, path, "/upper/init"))
 	assert.Equal(t, "ca", debugfsCat(t, path, guestCACertPath))
-}
-
-func writeHostFile(t *testing.T, content string) string {
-	t.Helper()
-	p := filepath.Join(t.TempDir(), "file")
-	require.NoError(t, os.WriteFile(p, []byte(content), 0o644))
-	return p
 }

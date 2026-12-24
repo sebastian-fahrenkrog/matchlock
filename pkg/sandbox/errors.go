@@ -32,7 +32,7 @@ var (
 	ErrRootfsUpperNotRegular = errors.New("persistent rootfs upper is not a regular file")
 	ErrRootfsUpperInUse      = errors.New("persistent rootfs upper is in use by another VM")
 	ErrRootfsUpperChanged    = errors.New("persistent rootfs upper was replaced while preparing")
-	ErrRootfsUpperTampered   = errors.New("persistent rootfs upper runtime file could not be refreshed")
+	ErrRootfsUpperEmpty      = errors.New("persistent rootfs upper exists but is empty")
 
 	// Sandbox lifecycle errors (shared between darwin and linux)
 	ErrRegisterState          = errors.New("register VM state")
