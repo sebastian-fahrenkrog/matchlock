@@ -844,6 +844,15 @@ Overlay-Mount und `pivot_root` startet PID 1 Programme aus dem gemischten Root (
 
 Ohne `--rootfs-upper` bleibt alles wie bisher (der Host schreibt guest-init und CA ins frische Upper).
 
+**`upper/` und `work/` ohne Symlinks.** Ein wiederverwendetes Upper kommt vom Gast. Er könnte `upper` oder
+`work` in der Wurzel des Dateisystems durch einen Symlink ersetzen, dann würde das Overlay dorthin schreiben,
+wohin der Link zeigt. guest-init öffnet deshalb die Wurzel des eingehängten Uppers mit
+`O_NOFOLLOW|O_DIRECTORY`, legt beide Verzeichnisse mit `mkdirat` an, falls sie fehlen, und öffnet sie dann mit
+`openat2` (`O_NOFOLLOW`, `RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS`). Ist eines davon ein Symlink oder eine Datei,
+bricht der Boot ab (`ErrOverlaySetup`). Das gilt bei jedem Start, auch ohne geschützte Pfade, und auch für das
+kurzlebige Upper, wo es nichts ändert (`ensureUpperDirsNoFollow`). Da zu diesem Zeitpunkt noch kein anderer
+Prozess läuft, kann der Overlay-Mount die geprüften Pfade verwenden.
+
 **Geschützte Pfade (`--rootfs-protect PFAD`, mehrfach; API `rootfs_protect`, SDK `WithRootfsProtect`).**
 Nur zusammen mit `--rootfs-upper`. Der Host legt die Liste als `/matchlock/protect` (eine Zeile je Muster)
 auf die Bootstrap-Disk. guest-init liest sie dort vor dem Overlay-Mount und räumt, bevor das Overlay die
@@ -854,6 +863,26 @@ rohe Upper-Schicht sieht, für jedes Muster weg, was der Gast dort hinterlassen 
   Upper-Schicht, damit das Verzeichnis des Images nicht verdeckt oder umgelenkt wird;
 - ein Elternelement, das kein Verzeichnis ist (Symlink, Datei, Whiteout): es verdeckt den ganzen Teilbaum
   des Images und wird entfernt; darunter liegende Einträge aus dem Image erscheinen dann wieder.
+
+Vorher löscht guest-init per `FS_IOC_SETFLAGS` die Flags `FS_IMMUTABLE_FL` und `FS_APPEND_FL` (`chattr +i`/`+a`)
+an jedem Verzeichnis der Elternkette, an jedem zu entfernenden Eintrag und rekursiv an allem darunter. Sonst
+könnte der Gast mit einem einzigen `chattr +i` dafür sorgen, dass das Entfernen scheitert und die Schicht nicht
+mehr bootet. Geöffnet werden dafür nur reguläre Dateien und Verzeichnisse (`O_NOFOLLOW|O_NONBLOCK`). Symlinks,
+Whiteouts und Gerätedateien öffnet guest-init nie, weil schon das Öffnen eines Geräts Folgen haben kann.
+Trägt ein solcher Eintrag ein Flag (das geht nur, wenn root im Gast das Inode roh setzt, etwa mit `debugfs`
+auf dem Blockgerät), schlägt das Entfernen fehl und der Boot bricht ab. Dann muss jemand das Image von Hand
+aufräumen oder es verwerfen. Geschützte Pfade werden in diesem Fall nicht umgangen.
+
+Jedes Verzeichnis der Elternkette, die Wurzel der Upper-Schicht eingeschlossen, wird außerdem gehärtet:
+
+- die POSIX-ACLs `system.posix_acl_access` und `system.posix_acl_default` werden entfernt;
+- Besitzer und Gruppe werden auf root:root gesetzt;
+- der Modus wird `mode &^ 0022`, Schreibrechte für Gruppe und andere fallen also weg.
+
+So kann ein unprivilegierter Prozess im Gast unter einem geschützten Pfad nichts neu anlegen. Weil das jedes
+Elternverzeichnis bei jedem Start trifft, sollen Muster nur unter Verzeichnissen stehen, die im Image root
+gehören. Ein Muster unter einem Benutzerverzeichnis wie `/home/agent/...` würde `/home/agent` bei jedem
+Start an root übergeben. sandburg übergibt nur Pfade, die diese Bedingung erfüllen; matchlock prüft das nicht.
 
 Aufgelöst wird wie bei der CA mit `openat2` (`RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS`), Verzeichnisse werden
 rekursiv entfernt, ohne einem Symlink zu folgen. Muster sind absolut, ohne `.`/`..`/`//`, und dürfen ein `*`
@@ -887,7 +916,7 @@ außerhalb jedes Ordners, den die VM als Mount sieht.
 | `pkg/sandbox/errors.go` | `ErrRootfsUpper*` |
 | `pkg/vm/backend.go`, `pkg/vm/darwin/backend.go`, `pkg/vm/linux/backend.go` | `VMConfig.OverlayUpperPersistent` → `matchlock.overlay.persistent=1` |
 | `cmd/guest-init/main.go`, `runtime_install.go` | Kommandozeilen-Flag, `readRuntimePayload`, `installRuntimePayload`, `replaceFileBeneath`, `--capabilities` |
-| `cmd/guest-init/protect.go` | `readProtectList`, `resetProtectedPaths` (vor dem Overlay-Mount in `setupOverlayRoot`) |
+| `cmd/guest-init/protect.go` | `readProtectList`, `resetProtectedPaths` (vor dem Overlay-Mount in `setupOverlayRoot`), `clearInodeFlags`, `resetParentDir`, `ensureUpperDirsNoFollow` |
 | `internal/guestcap/guestcap.go` | Markierung `PersistentUpper` |
 | `pkg/sandbox/upper_disk.go` | zusätzlich `checkPersistentUpperConfig`, `requireGuestInitCapability`, `validateProtectPatterns`, Liste auf die Bootstrap-Disk |
 | `pkg/api/config.go`, `cmd/matchlock/cmd_run.go`, `pkg/sdk` | `RootfsUpper`, `RootfsProtect`, `--rootfs-upper`, `--rootfs-protect`, `WithRootfsUpper`, `WithRootfsProtect` |
@@ -899,7 +928,8 @@ und Linux. `cmd/guest-init/runtime_install_test.go` (Symlink auf `/opt/matchlock
 als Zieldatei, Datei statt Verzeichnis, nicht leeres Verzeichnis, alte CA entfernt, kein Schreiben durch
 einen Symlink), `cmd/guest-init/protect_test.go` (Muster, Liste, Einträge samt Verzeichnissen entfernt,
 nur passende, Symlink als Elternelement und als Eintrag ohne Folgen, Datei und Whiteout statt
-Elternverzeichnis, Whiteouts, `opaque` an allen Eltern), Prüfung der Markierung und der Muster in
+Elternverzeichnis, Whiteouts, `opaque` an allen Eltern, `immutable`/`append` an Einträgen und Eltern,
+Elternkette auf root:root, 0755 und ohne ACLs, `upper`/`work` als Symlink oder Datei abgelehnt), Prüfung der Markierung und der Muster in
 `pkg/sandbox/upper_disk_test.go`, `pkg/vm/darwin/kernel_args_test.go`.
 
 ## Installation
