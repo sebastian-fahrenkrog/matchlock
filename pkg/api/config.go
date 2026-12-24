@@ -34,10 +34,13 @@ type ImageConfig struct {
 }
 
 type Config struct {
-	ID         string        `json:"id,omitempty"`
-	Image      string        `json:"image,omitempty"`
-	Privileged bool          `json:"privileged,omitempty"`
-	Kernel     *KernelConfig `json:"kernel,omitempty"`
+	ID         string `json:"id,omitempty"`
+	Image      string `json:"image,omitempty"`
+	Privileged bool   `json:"privileged,omitempty"`
+	// AllowSudo skips only no_new_privs in the guest so setuid binaries such
+	// as sudo work. Capability drops and seccomp stay (see FORK.md, patch 18).
+	AllowSudo bool          `json:"allow_sudo,omitempty"`
+	Kernel    *KernelConfig `json:"kernel,omitempty"`
 	// LaunchEntrypoint starts image ENTRYPOINT/CMD in detached mode during create.
 	// This is used by SDK `launch` convenience helpers.
 	LaunchEntrypoint bool              `json:"launch_entrypoint,omitempty"`
@@ -544,6 +547,9 @@ func (c *Config) Merge(other *Config) *Config {
 	}
 	if other.Privileged {
 		result.Privileged = true
+	}
+	if other.AllowSudo {
+		result.AllowSudo = true
 	}
 	if other.Kernel != nil {
 		result.Kernel = other.Kernel

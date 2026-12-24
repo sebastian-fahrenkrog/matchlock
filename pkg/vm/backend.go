@@ -41,6 +41,7 @@ type VMConfig struct {
 	Workspace           string              // Guest VFS mount point (empty when VFS is disabled)
 	UseInterception     bool                // Use network interception (MITM proxy)
 	Privileged          bool                // Skip in-guest security restrictions (seccomp, cap drop, no_new_privs)
+	AllowSudo           bool                // Skip only no_new_privs so setuid binaries (sudo) work; seccomp and cap drop stay
 	DNSServers          []string            // DNS servers for the guest (default: 8.8.8.8, 8.8.4.4)
 	Hostname            string              // Hostname for the guest (default: vm's ID)
 	AddHosts            []api.HostIPMapping // Additional /etc/hosts entries injected at boot
@@ -98,4 +99,18 @@ func KernelIPDNSSuffix(dnsServers []string) string {
 // KernelDNSParam returns a comma-separated DNS list for the matchlock.dns= cmdline param.
 func KernelDNSParam(dnsServers []string) string {
 	return strings.Join(dnsServers, ",")
+}
+
+// GuestHardeningKernelArg returns the kernel command line flag that tells the
+// guest sandbox launcher how much in-guest hardening to skip. Privileged
+// supersedes AllowSudo. The result is empty or starts with a space.
+func GuestHardeningKernelArg(privileged, allowSudo bool) string {
+	switch {
+	case privileged:
+		return " matchlock.privileged=1"
+	case allowSudo:
+		return " matchlock.allow_sudo=1"
+	default:
+		return ""
+	}
 }

@@ -272,6 +272,7 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 		SubnetCIDR:          subnetCIDR,
 		Workspace:           workspace,
 		Privileged:          config.Privileged,
+		AllowSudo:           config.AllowSudo,
 		ExtraDisks:          extraDisks,
 		DNSServers:          config.Network.GetDNSServers(),
 		Hostname:            hostname,

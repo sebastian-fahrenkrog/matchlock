@@ -15,6 +15,9 @@ type CreateOptions struct {
 	KernelRef string
 	// Privileged skips in-guest security restrictions (seccomp, cap drop, no_new_privs)
 	Privileged bool
+	// AllowSudo skips only no_new_privs so sudo and other setuid binaries
+	// work; capability drops and seccomp stay in place.
+	AllowSudo bool
 	// CPUs is the number of vCPUs
 	CPUs float64
 	// MemoryMB is the memory in megabytes

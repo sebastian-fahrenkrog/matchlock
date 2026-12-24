@@ -37,6 +37,13 @@ func TestBuilderKernel(t *testing.T) {
 	require.Equal(t, "file:///tmp/vmlinux", opts.KernelRef)
 }
 
+func TestBuilderAllowSudo(t *testing.T) {
+	opts := New("alpine:latest").WithAllowSudo().Options()
+
+	require.True(t, opts.AllowSudo)
+	require.False(t, opts.Privileged)
+}
+
 func TestBuilderAllowHost(t *testing.T) {
 	opts := New("alpine:latest").
 		AllowHost("api.openai.com").

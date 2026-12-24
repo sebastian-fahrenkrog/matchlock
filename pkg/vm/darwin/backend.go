@@ -207,10 +207,7 @@ func (b *DarwinBackend) buildKernelArgs(config *vm.VMConfig) string {
 	mtu := effectiveMTU(config.MTU)
 
 	// Root device is /dev/vda (first virtio block device)
-	privilegedArg := ""
-	if config.Privileged {
-		privilegedArg = " matchlock.privileged=1"
-	}
+	privilegedArg := vm.GuestHardeningKernelArg(config.Privileged, config.AllowSudo)
 
 	diskArgs := ""
 	devLetter := 'b' // vda is rootfs

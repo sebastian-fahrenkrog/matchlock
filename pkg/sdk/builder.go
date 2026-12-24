@@ -31,6 +31,13 @@ func (b *SandboxBuilder) WithPrivileged() *SandboxBuilder {
 	return b
 }
 
+// WithAllowSudo lets setuid binaries such as sudo work in the guest by
+// skipping no_new_privs. Capability drops and seccomp stay in place.
+func (b *SandboxBuilder) WithAllowSudo() *SandboxBuilder {
+	b.opts.AllowSudo = true
+	return b
+}
+
 // WithKernel selects the guest kernel to boot.
 // Supports empty (default), file:///absolute/path, or OCI image refs.
 func (b *SandboxBuilder) WithKernel(ref string) *SandboxBuilder {

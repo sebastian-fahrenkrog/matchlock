@@ -287,6 +287,33 @@ func TestCreateSendsKernelRef(t *testing.T) {
 	assert.Equal(t, map[string]interface{}{"ref": "file:///tmp/vmlinux"}, capturedKernel)
 }
 
+func TestCreateSendsAllowSudo(t *testing.T) {
+	var captured map[string]interface{}
+
+	client, cleanup := newScriptedClient(t, func(req request) response {
+		if req.Method == "create" {
+			if params, ok := req.Params.(map[string]interface{}); ok {
+				captured = params
+			}
+			return response{JSONRPC: "2.0", Result: json.RawMessage(`{"id":"vm-sudo"}`), ID: &req.ID}
+		}
+		return response{JSONRPC: "2.0", Error: &rpcError{Code: ErrCodeMethodNotFound, Message: "Method not found"}, ID: &req.ID}
+	})
+	defer cleanup()
+
+	_, err := client.Create(CreateOptions{Image: "alpine:latest", AllowSudo: true})
+	require.NoError(t, err)
+	assert.Equal(t, true, captured["allow_sudo"])
+	_, hasPrivileged := captured["privileged"]
+	assert.False(t, hasPrivileged)
+
+	captured = nil
+	_, err = client.Create(CreateOptions{Image: "alpine:latest"})
+	require.NoError(t, err)
+	_, hasAllowSudo := captured["allow_sudo"]
+	assert.False(t, hasAllowSudo, "allow_sudo is omitted unless requested")
+}
+
 func TestCreateSendsMountOwner(t *testing.T) {
 	var capturedMount map[string]interface{}
 

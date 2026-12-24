@@ -302,9 +302,7 @@ func (m *LinuxMachine) generateFirecrackerConfig() []byte {
 			kernelArgs += fmt.Sprintf(" ip=%s::%s:255.255.255.0::eth0:off%s matchlock.mtu=%d",
 				guestIP, gatewayIP, vm.KernelIPDNSSuffix(m.config.DNSServers), mtu)
 		}
-		if m.config.Privileged {
-			kernelArgs += " matchlock.privileged=1"
-		}
+		kernelArgs += vm.GuestHardeningKernelArg(m.config.Privileged, m.config.AllowSudo)
 		kernelArgs += fmt.Sprintf(" matchlock.cpus=%g", m.config.CPUs)
 		devLetter := 'b' // vda is rootfs
 		if m.config.OverlayEnabled {

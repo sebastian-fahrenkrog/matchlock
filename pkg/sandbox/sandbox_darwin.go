@@ -238,6 +238,7 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 		Workspace:           workspace,
 		UseInterception:     needsInterception,
 		Privileged:          config.Privileged,
+		AllowSudo:           config.AllowSudo,
 		PrebuiltRootfs:      bootstrapRootfsPath,
 		ExtraDisks:          extraDisks,
 		DNSServers:          config.Network.GetDNSServers(),

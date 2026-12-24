@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -360,4 +361,20 @@ func TestValidateVFS_AllowsInterceptionWithMounts(t *testing.T) {
 	}
 
 	require.NoError(t, cfg.ValidateVFS())
+}
+
+func TestConfigMerge_AllowSudo(t *testing.T) {
+	base := DefaultConfig()
+	assert.False(t, base.AllowSudo)
+
+	merged := base.Merge(&Config{AllowSudo: true})
+	assert.True(t, merged.AllowSudo)
+	assert.False(t, merged.Privileged, "allow-sudo must not imply privileged")
+}
+
+func TestConfigAllowSudoJSON(t *testing.T) {
+	var cfg Config
+	require.NoError(t, json.Unmarshal([]byte(`{"allow_sudo": true}`), &cfg))
+	assert.True(t, cfg.AllowSudo)
+	assert.False(t, cfg.Privileged)
 }

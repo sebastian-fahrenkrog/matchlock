@@ -31,6 +31,25 @@ const (
 	sysKexecFileLoadArm64   = 294
 )
 
+// Additional syscalls blocked in allow-sudo mode. In that mode a workload can
+// regain root through a setuid binary (sudo), so the filter also refuses the
+// kernel interfaces that root would otherwise reach through CAP_BPF,
+// CAP_PERFMON or CAP_SYS_MODULE. None of them is needed by apt, dpkg, pecl or
+// sudo.
+const (
+	sysBpfAmd64           = 321
+	sysPerfEventOpenAmd64 = 298
+	sysInitModuleAmd64    = 175
+	sysFinitModuleAmd64   = 313
+	sysDeleteModuleAmd64  = 176
+
+	sysBpfArm64           = 280
+	sysPerfEventOpenArm64 = 241
+	sysInitModuleArm64    = 105
+	sysFinitModuleArm64   = 273
+	sysDeleteModuleArm64  = 106
+)
+
 const (
 	prSetSeccomp      = 22
 	seccompModeFilter = 2
@@ -83,32 +102,127 @@ func bpfJump(code uint16, k uint32, jt, jf uint8) sockFilter {
 	return sockFilter{Code: code, Jt: jt, Jf: jf, K: k}
 }
 
+// sandboxMode selects how much in-guest hardening the launcher applies.
+type sandboxMode int
+
+const (
+	// sandboxModeDefault drops dangerous capabilities from the bounding set,
+	// sets no_new_privs and installs the seccomp filter.
+	sandboxModeDefault sandboxMode = iota
+	// sandboxModeAllowSudo is the default without no_new_privs, so setuid
+	// binaries such as sudo work. The bounding set is the same as in the
+	// default mode and the seccomp filter blocks a superset of the default.
+	sandboxModeAllowSudo
+	// sandboxModePrivileged skips all in-guest hardening.
+	sandboxModePrivileged
+)
+
+const (
+	cmdlinePrivileged = "matchlock.privileged=1"
+	cmdlineAllowSudo  = "matchlock.allow_sudo=1"
+)
+
+func (m sandboxMode) String() string {
+	switch m {
+	case sandboxModeAllowSudo:
+		return "allow-sudo"
+	case sandboxModePrivileged:
+		return "privileged"
+	default:
+		return "default"
+	}
+}
+
+// sandboxModeFromCmdline derives the launcher mode from the kernel command
+// line. Privileged wins over allow-sudo because it is the broader mode.
+func sandboxModeFromCmdline(cmdline string) sandboxMode {
+	mode := sandboxModeDefault
+	for _, field := range strings.Fields(cmdline) {
+		switch field {
+		case cmdlinePrivileged:
+			return sandboxModePrivileged
+		case cmdlineAllowSudo:
+			mode = sandboxModeAllowSudo
+		}
+	}
+	return mode
+}
+
+// droppedCapabilities lists the capabilities removed from the bounding set.
+// allow-sudo keeps the default list: everything package management needs
+// (setuid, setgid, chown, dac_override, fowner, fsetid, setfcap, ...) stays.
+func droppedCapabilities(mode sandboxMode) []uintptr {
+	if mode == sandboxModePrivileged {
+		return nil
+	}
+	return []uintptr{capSysPtrace, capSysAdmin, capSysModule, capSysRawio, capSysBoot}
+}
+
+// setsNoNewPrivs reports whether the launcher sets no_new_privs.
+func setsNoNewPrivs(mode sandboxMode) bool {
+	return mode == sandboxModeDefault
+}
+
+// installsSeccomp reports whether the launcher installs the seccomp filter.
+func installsSeccomp(mode sandboxMode) bool {
+	return mode != sandboxModePrivileged
+}
+
 func blockedSyscalls() ([]uint32, uint32) {
+	return blockedSyscallsFor(sandboxModeDefault)
+}
+
+func blockedSyscallsFor(mode sandboxMode) ([]uint32, uint32) {
 	switch runtime.GOARCH {
 	case "arm64":
-		return []uint32{
+		blocked := []uint32{
 			sysProcessVMReadvArm64,
 			sysProcessVMWritevArm64,
 			sysPtraceArm64,
 			sysKexecLoadArm64,
 			sysKexecFileLoadArm64,
-		}, auditArchAARCH64
+		}
+		if mode == sandboxModeAllowSudo {
+			blocked = append(blocked,
+				sysBpfArm64,
+				sysPerfEventOpenArm64,
+				sysInitModuleArm64,
+				sysFinitModuleArm64,
+				sysDeleteModuleArm64,
+			)
+		}
+		return blocked, auditArchAARCH64
 	default:
-		return []uint32{
+		blocked := []uint32{
 			sysProcessVMReadvAmd64,
 			sysProcessVMWritevAmd64,
 			sysPtraceAmd64,
 			sysKexecLoadAmd64,
 			sysKexecFileLoadAmd64,
-		}, auditArchX86_64
+		}
+		if mode == sandboxModeAllowSudo {
+			blocked = append(blocked,
+				sysBpfAmd64,
+				sysPerfEventOpenAmd64,
+				sysInitModuleAmd64,
+				sysFinitModuleAmd64,
+				sysDeleteModuleAmd64,
+			)
+		}
+		return blocked, auditArchX86_64
 	}
 }
 
-// buildSeccompFilter creates a BPF program that blocks dangerous syscalls
-// (process_vm_readv, process_vm_writev, ptrace, kexec_load, kexec_file_load)
-// with EPERM. All other syscalls are allowed.
+// buildSeccompFilter creates the default BPF program that blocks dangerous
+// syscalls (process_vm_readv, process_vm_writev, ptrace, kexec_load,
+// kexec_file_load) with EPERM. All other syscalls are allowed.
 func buildSeccompFilter() []sockFilter {
-	blocked, auditArch := blockedSyscalls()
+	return buildSeccompFilterFor(sandboxModeDefault)
+}
+
+// buildSeccompFilterFor creates the BPF program for the given mode.
+func buildSeccompFilterFor(mode sandboxMode) []sockFilter {
+	blocked, auditArch := blockedSyscallsFor(mode)
 
 	filter := []sockFilter{
 		bpfStmt(bpfLD|bpfW|bpfABS, 4),
@@ -131,19 +245,15 @@ func buildSeccompFilter() []sockFilter {
 // process is a re-execed sandbox launcher (not the main agent).
 const sandboxLauncherEnvKey = "__MATCHLOCK_SANDBOX_LAUNCHER"
 
-// isPrivilegedMode checks /proc/cmdline for matchlock.privileged=1.
-// When privileged, the sandbox launcher skips cap drops, seccomp, and no_new_privs.
-func isPrivilegedMode() bool {
+// launcherMode reads /proc/cmdline. matchlock.privileged=1 skips cap drops,
+// seccomp and no_new_privs; matchlock.allow_sudo=1 skips only no_new_privs and
+// widens the seccomp filter.
+func launcherMode() sandboxMode {
 	data, err := os.ReadFile("/proc/cmdline")
 	if err != nil {
-		return false
+		return sandboxModeDefault
 	}
-	for _, field := range strings.Fields(string(data)) {
-		if field == "matchlock.privileged=1" {
-			return true
-		}
-	}
-	return false
+	return sandboxModeFromCmdline(string(data))
 }
 
 // isSandboxLauncher returns true if this process was re-execed as a sandbox launcher.
@@ -162,28 +272,33 @@ func runSandboxLauncher() {
 	syscall.Unmount("/proc", syscall.MNT_DETACH)
 	syscall.Mount("proc", "/proc", "proc", 0, "")
 
-	privileged := isPrivilegedMode()
+	mode := launcherMode()
 
-	if !privileged {
-		// Drop specific dangerous capabilities from the bounding set
-		for _, cap := range []uintptr{capSysPtrace, capSysAdmin, capSysModule, capSysRawio, capSysBoot} {
-			syscall.RawSyscall(syscall.SYS_PRCTL, prCapBSetDrop, cap, 0)
-		}
+	// Drop specific dangerous capabilities from the bounding set
+	for _, cap := range droppedCapabilities(mode) {
+		syscall.RawSyscall(syscall.SYS_PRCTL, prCapBSetDrop, cap, 0)
+	}
 
-		// Set no_new_privs (required for seccomp and prevents privilege escalation)
+	// Set no_new_privs (prevents privilege escalation through setuid binaries).
+	// allow-sudo skips it; seccomp is then installed with CAP_SYS_ADMIN, which
+	// the launcher (root, effective set untouched by the bounding-set drop)
+	// still holds.
+	if setsNoNewPrivs(mode) {
 		if _, _, errno := syscall.RawSyscall(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0); errno != 0 {
 			fmt.Fprintf(os.Stderr, "matchlock: failed to set no_new_privs: %v\n", errno)
 			os.Exit(127)
 		}
+	}
 
-		// Install seccomp filter
-		filter := buildSeccompFilter()
+	// Install seccomp filter
+	if installsSeccomp(mode) {
+		filter := buildSeccompFilterFor(mode)
 		prog := sockFprog{
 			Len:    uint16(len(filter)),
 			Filter: &filter[0],
 		}
 		if _, _, errno := syscall.RawSyscall(syscall.SYS_PRCTL, prSetSeccomp, seccompModeFilter, uintptr(unsafe.Pointer(&prog))); errno != 0 {
-			fmt.Fprintf(os.Stderr, "matchlock: failed to install seccomp filter: %v\n", errno)
+			fmt.Fprintf(os.Stderr, "matchlock: failed to install seccomp filter (%s mode): %v\n", mode, errno)
 			os.Exit(127)
 		}
 	}
