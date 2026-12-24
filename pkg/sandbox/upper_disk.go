@@ -3,13 +3,16 @@
 package sandbox
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 
 	"github.com/jingkaihe/matchlock/internal/errx"
+	"github.com/jingkaihe/matchlock/internal/guestcap"
 )
 
 // guestCACertPath is where the per-run interception CA lives in the upper image.
@@ -19,6 +22,10 @@ const guestCACertPath = "/upper/etc/ssl/certs/matchlock-ca.crt"
 // upper is persistent. guest-init reads it from there before mounting the
 // overlay (cmd/guest-init, bootstrapCACertPath).
 const bootstrapCACertGuestPath = "/matchlock/ca.crt"
+
+// bootstrapProtectGuestPath carries the --rootfs-protect patterns, one per
+// line, to guest-init (cmd/guest-init, bootstrapProtectListPath).
+const bootstrapProtectGuestPath = "/matchlock/protect"
 
 // upperDisk is the writable overlay upper image of one VM.
 //
@@ -36,6 +43,10 @@ const bootstrapCACertGuestPath = "/matchlock/ca.crt"
 type upperDisk struct {
 	path       string
 	persistent bool
+
+	// protect lists --rootfs-protect patterns guest-init resets in the raw
+	// upper layer on every start (persistent only).
+	protect []string
 
 	mu   sync.Mutex
 	lock *os.File // persistent only: the flock'ed handle
@@ -227,6 +238,12 @@ func (u *upperDisk) refreshRuntimeFiles(bootstrapPath string, caCertPEM []byte) 
 				return errx.Wrap(ErrInjectCACert, err)
 			}
 		}
+		if len(u.protect) > 0 {
+			list := []byte(strings.Join(u.protect, "\n") + "\n")
+			if err := injectConfigFileIntoRootfs(bootstrapPath, bootstrapProtectGuestPath, list); err != nil {
+				return errx.Wrap(ErrPrepareBootstrapRoot, err)
+			}
+		}
 		return u.verify()
 	}
 	if err := prepareOverlayUpperRootfs(u.path); err != nil {
@@ -235,6 +252,58 @@ func (u *upperDisk) refreshRuntimeFiles(bootstrapPath string, caCertPEM []byte) 
 	if caCertPEM != nil {
 		if err := injectConfigFileIntoRootfs(u.path, guestCACertPath, caCertPEM); err != nil {
 			return errx.Wrap(ErrInjectCACert, err)
+		}
+	}
+	return nil
+}
+
+// checkPersistentUpperConfig runs before anything is created for a VM with a
+// persistent upper: the protect patterns must be valid, and the guest-init
+// that will boot must declare guestcap.PersistentUpper. An older guest-init
+// ignores matchlock.overlay.persistent=1 and would run the binaries stored in
+// a reused upper.
+func checkPersistentUpperConfig(persistentPath string, protect []string, guestInitPath string) error {
+	if persistentPath == "" {
+		if len(protect) > 0 {
+			return errx.With(ErrRootfsProtect, ": --rootfs-protect needs --rootfs-upper")
+		}
+		return nil
+	}
+	if err := validateProtectPatterns(protect); err != nil {
+		return err
+	}
+	return requireGuestInitCapability(guestInitPath, guestcap.PersistentUpper)
+}
+
+// requireGuestInitCapability checks that the guest-init binary at path
+// carries the capability marker.
+func requireGuestInitCapability(path, marker string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return errx.With(ErrGuestInitUnsupported, ": read guest-init at %s: %w", path, err)
+	}
+	if !bytes.Contains(data, []byte(marker)) {
+		return errx.With(ErrGuestInitUnsupported, ": guest-init at %s lacks %q; build guest-init from this fork (cmd/guest-init)", path, marker)
+	}
+	return nil
+}
+
+// validateProtectPatterns mirrors guest-init's check: absolute, clean, no
+// newline, one "*" only at the end of the last element, after a prefix.
+func validateProtectPatterns(patterns []string) error {
+	for _, p := range patterns {
+		if !strings.HasPrefix(p, "/") || strings.ContainsAny(p, "\x00\n\r") {
+			return errx.With(ErrRootfsProtect, ": invalid pattern %q", p)
+		}
+		parts := strings.Split(strings.TrimPrefix(p, "/"), "/")
+		for i, part := range parts {
+			if part == "" || part == "." || part == ".." {
+				return errx.With(ErrRootfsProtect, ": invalid pattern %q", p)
+			}
+			star := strings.Index(part, "*")
+			if star >= 0 && (i != len(parts)-1 || star != len(part)-1 || part == "*") {
+				return errx.With(ErrRootfsProtect, ": %q: '*' only at the end of the last element, after a prefix", p)
+			}
 		}
 	}
 	return nil

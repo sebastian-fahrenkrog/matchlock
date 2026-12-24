@@ -21,6 +21,9 @@ type CreateOptions struct {
 	// RootfsUpper is a host path to a persistent overlay upper image: created
 	// on first use, reused afterwards, never deleted, one VM at a time.
 	RootfsUpper string
+	// RootfsProtect lists guest paths reset to the image on every start of
+	// the persistent upper.
+	RootfsProtect []string
 	// CPUs is the number of vCPUs
 	CPUs float64
 	// MemoryMB is the memory in megabytes

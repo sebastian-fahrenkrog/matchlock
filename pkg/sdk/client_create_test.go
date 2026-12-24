@@ -328,15 +328,18 @@ func TestCreateSendsRootfsUpper(t *testing.T) {
 	})
 	defer cleanup()
 
-	_, err := client.Create(CreateOptions{Image: "alpine:latest", RootfsUpper: "/tmp/upper.ext4"})
+	_, err := client.Create(CreateOptions{Image: "alpine:latest", RootfsUpper: "/tmp/upper.ext4", RootfsProtect: []string{"/etc/sudoers.d/agent"}})
 	require.NoError(t, err)
 	assert.Equal(t, "/tmp/upper.ext4", captured["rootfs_upper"])
+	assert.Equal(t, []interface{}{"/etc/sudoers.d/agent"}, captured["rootfs_protect"])
 
 	captured = nil
 	_, err = client.Create(CreateOptions{Image: "alpine:latest"})
 	require.NoError(t, err)
 	_, has := captured["rootfs_upper"]
 	assert.False(t, has, "rootfs_upper is omitted unless requested")
+	_, has = captured["rootfs_protect"]
+	assert.False(t, has, "rootfs_protect is omitted unless requested")
 }
 
 func TestCreateSendsMountOwner(t *testing.T) {

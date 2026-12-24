@@ -388,3 +388,10 @@ func TestConfigRootfsUpper(t *testing.T) {
 	assert.Equal(t, "/srv/p/upper.ext4", merged.RootfsUpper)
 	assert.Empty(t, DefaultConfig().Merge(&Config{}).RootfsUpper)
 }
+
+func TestConfigRootfsProtect(t *testing.T) {
+	var cfg Config
+	require.NoError(t, json.Unmarshal([]byte(`{"rootfs_upper": "/u.ext4", "rootfs_protect": ["/usr/local/bin/sandburg-*"]}`), &cfg))
+	assert.Equal(t, []string{"/usr/local/bin/sandburg-*"}, cfg.RootfsProtect)
+	assert.Equal(t, []string{"/usr/local/bin/sandburg-*"}, DefaultConfig().Merge(&cfg).RootfsProtect)
+}

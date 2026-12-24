@@ -13,6 +13,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/jingkaihe/matchlock/internal/guestcap"
 )
 
 func requireE2fsprogs(t *testing.T) {
@@ -266,4 +268,56 @@ func TestUpperDiskPersistentRefusesHardLinks(t *testing.T) {
 	u2, err := acquireUpperDisk("", persistent, 16)
 	require.NoError(t, err, "a single link is accepted again")
 	require.NoError(t, u2.release())
+}
+
+func TestCheckPersistentUpperConfigGuestInitCapability(t *testing.T) {
+	dir := t.TempDir()
+	old := filepath.Join(dir, "guest-init-old")
+	require.NoError(t, os.WriteFile(old, []byte("\x7fELF upstream guest-init without marker"), 0o755))
+	current := filepath.Join(dir, "guest-init-fork")
+	require.NoError(t, os.WriteFile(current, []byte("\x7fELF ... "+guestcap.PersistentUpper+" ..."), 0o755))
+
+	err := checkPersistentUpperConfig("/srv/p/upper.ext4", nil, old)
+	require.ErrorIs(t, err, ErrGuestInitUnsupported)
+	assert.Contains(t, err.Error(), old, "the error names the guest-init that was found")
+
+	err = checkPersistentUpperConfig("/srv/p/upper.ext4", nil, filepath.Join(dir, "missing"))
+	require.ErrorIs(t, err, ErrGuestInitUnsupported)
+
+	require.NoError(t, checkPersistentUpperConfig("/srv/p/upper.ext4", []string{"/usr/local/bin/sandburg-*"}, current))
+
+	// Without a persistent upper guest-init is not inspected.
+	require.NoError(t, checkPersistentUpperConfig("", nil, old))
+}
+
+func TestCheckPersistentUpperConfigProtectPatterns(t *testing.T) {
+	current := filepath.Join(t.TempDir(), "guest-init")
+	require.NoError(t, os.WriteFile(current, []byte(guestcap.PersistentUpper), 0o755))
+
+	err := checkPersistentUpperConfig("", []string{"/etc/sudoers.d/agent"}, current)
+	require.ErrorIs(t, err, ErrRootfsProtect, "protect without a persistent upper is refused")
+
+	for _, ok := range []string{"/etc/sudoers.d/agent", "/usr/local/bin/sandburg-*", "/opt/x"} {
+		assert.NoError(t, checkPersistentUpperConfig("/u.ext4", []string{ok}, current), ok)
+	}
+	for _, bad := range []string{"relative", "/a/../b", "/a//b", "/a/./b", "/a*/b", "/a/*", "/a/b*c", "/a\nb", "/"} {
+		assert.ErrorIs(t, checkPersistentUpperConfig("/u.ext4", []string{bad}, current), ErrRootfsProtect, "%q", bad)
+	}
+}
+
+func TestUpperDiskPersistentRefreshWritesProtectList(t *testing.T) {
+	requireE2fsprogs(t)
+	persistent := filepath.Join(t.TempDir(), "upper.ext4")
+	bootstrap := createTestExt4(t, 10)
+
+	u, err := acquireUpperDisk("", persistent, 16)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = u.release() })
+	u.protect = []string{"/usr/local/bin/sandburg-*", "/etc/sudoers.d/agent"}
+	require.NoError(t, u.refreshRuntimeFiles(bootstrap, nil))
+
+	assert.Equal(t, "/usr/local/bin/sandburg-*\n/etc/sudoers.d/agent\n", debugfsCat(t, bootstrap, bootstrapProtectGuestPath))
+	out, err := debugfsStatOutput(persistent, "/upper")
+	require.NoError(t, err)
+	assert.Contains(t, out, "File not found", "the upper itself stays untouched")
 }

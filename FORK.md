@@ -844,10 +844,35 @@ Overlay-Mount und `pivot_root` startet PID 1 Programme aus dem gemischten Root (
 
 Ohne `--rootfs-upper` bleibt alles wie bisher (der Host schreibt guest-init und CA ins frische Upper).
 
-**Guest-init.** `matchlock.overlay.persistent=1` versteht nur das `guest-init` dieses Forks. Ein älteres
-bootet ein neues persistentes Upper nicht (`/opt/matchlock/guest-agent` fehlt) und würde in einem
-wiederverwendeten die Binaries aus dem Upper starten, also nie mit `--rootfs-upper` kombinieren. Bauen wie
-in Patch 18 beschrieben.
+**Geschützte Pfade (`--rootfs-protect PFAD`, mehrfach; API `rootfs_protect`, SDK `WithRootfsProtect`).**
+Nur zusammen mit `--rootfs-upper`. Der Host legt die Liste als `/matchlock/protect` (eine Zeile je Muster)
+auf die Bootstrap-Disk. guest-init liest sie dort vor dem Overlay-Mount und räumt, bevor das Overlay die
+rohe Upper-Schicht sieht, für jedes Muster weg, was der Gast dort hinterlassen hat:
+
+- den Eintrag selbst (Datei, Symlink, Whiteout, Verzeichnis rekursiv), damit wieder das Image durchscheint;
+- `trusted.overlay.opaque` und `trusted.overlay.redirect` an jedem Elternverzeichnis bis zur Wurzel der
+  Upper-Schicht, damit das Verzeichnis des Images nicht verdeckt oder umgelenkt wird;
+- ein Elternelement, das kein Verzeichnis ist (Symlink, Datei, Whiteout): es verdeckt den ganzen Teilbaum
+  des Images und wird entfernt; darunter liegende Einträge aus dem Image erscheinen dann wieder.
+
+Aufgelöst wird wie bei der CA mit `openat2` (`RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS`), Verzeichnisse werden
+rekursiv entfernt, ohne einem Symlink zu folgen. Muster sind absolut, ohne `.`/`..`/`//`, und dürfen ein `*`
+nur am Ende des letzten Elements nach einem Präfix tragen (`/usr/local/bin/sandburg-*`); Host und Gast
+prüfen das beide. Wo das Upper nichts hat, gibt es nichts zu tun.
+
+**Was das nicht leistet.** Das Zurücksetzen hilft gegen den einfachen Fall, dass der Gast eine geschützte
+Datei ersetzt. Gegen Umwege über das, was die geschützten Programme zur Laufzeit lesen, hilft es nicht:
+eine `.pth`-Datei in `site-packages`, ein ersetztes `python` oder `bash`, ein Skript in `/etc/profile.d`,
+`LD_PRELOAD` über `/etc/ld.so.preload` und Ähnliches bleiben im Upper und wirken weiter. Hooks in der VM sind
+mit sudo und dieser Schicht eine Hilfe, keine Grenze. Was verlässlich sein muss, gehört auf den Host.
+
+**Guest-init.** `matchlock.overlay.persistent=1` und `/matchlock/protect` versteht nur das `guest-init`
+dieses Forks. Ein älteres würde in einem wiederverwendeten Upper die Binaries aus dem Upper starten. Deshalb
+lehnt der Host `--rootfs-upper` ab, wenn das gefundene `guest-init` (dieselbe Auflösung wie beim Start,
+`DefaultGuestInitPath`) die Markierung `matchlock-guest-init-cap:persistent-upper-v1` nicht enthält:
+`guest-init does not support the persistent rootfs upper: guest-init at <pfad> lacks "…"; build guest-init
+from this fork (cmd/guest-init)`. Die Markierung steht in `internal/guestcap`; guest-init gibt sie mit
+`--capabilities` aus. Bauen wie in Patch 18 beschrieben.
 
 **Grenze.** Der Gast-Kernel parst das Upper beim Mount; das ist Sache der VM. Root im Gast kann den
 Bootstrap-Datenträger unter `/.old-root` während des Laufs ändern; der Host liest ihn danach nicht, er löscht
@@ -861,15 +886,21 @@ außerhalb jedes Ordners, den die VM als Mount sieht.
 | `pkg/sandbox/sandbox_darwin.go`, `sandbox_linux.go` | Upper über `upperDisk`, `RootfsPath` nur für das kurzlebige Image, `OverlayUpperPersistent` |
 | `pkg/sandbox/errors.go` | `ErrRootfsUpper*` |
 | `pkg/vm/backend.go`, `pkg/vm/darwin/backend.go`, `pkg/vm/linux/backend.go` | `VMConfig.OverlayUpperPersistent` → `matchlock.overlay.persistent=1` |
-| `cmd/guest-init/main.go`, `runtime_install.go` | Kommandozeilen-Flag, `readRuntimePayload`, `installRuntimePayload`, `replaceFileBeneath` |
-| `pkg/api/config.go`, `cmd/matchlock/cmd_run.go`, `pkg/sdk` | `RootfsUpper`, `--rootfs-upper`, `WithRootfsUpper` |
+| `cmd/guest-init/main.go`, `runtime_install.go` | Kommandozeilen-Flag, `readRuntimePayload`, `installRuntimePayload`, `replaceFileBeneath`, `--capabilities` |
+| `cmd/guest-init/protect.go` | `readProtectList`, `resetProtectedPaths` (vor dem Overlay-Mount in `setupOverlayRoot`) |
+| `internal/guestcap/guestcap.go` | Markierung `PersistentUpper` |
+| `pkg/sandbox/upper_disk.go` | zusätzlich `checkPersistentUpperConfig`, `requireGuestInitCapability`, `validateProtectPatterns`, Liste auf die Bootstrap-Disk |
+| `pkg/api/config.go`, `cmd/matchlock/cmd_run.go`, `pkg/sdk` | `RootfsUpper`, `RootfsProtect`, `--rootfs-upper`, `--rootfs-protect`, `WithRootfsUpper`, `WithRootfsProtect` |
 
 Tests: `pkg/sandbox/upper_disk_test.go` (anlegen, wiederverwenden, ein vorhandenes Image bleibt Byte für
 Byte unverändert, auch wenn es kein Dateisystem ist; CA landet auf der Bootstrap-Disk; leere vorhandene
 Datei abgelehnt; Sperre gegen zweite VM; Symlink, Nicht-Datei und Hardlink abgelehnt; Austausch erkannt), unter macOS
 und Linux. `cmd/guest-init/runtime_install_test.go` (Symlink auf `/opt/matchlock` nach außen, Symlink
 als Zieldatei, Datei statt Verzeichnis, nicht leeres Verzeichnis, alte CA entfernt, kein Schreiben durch
-einen Symlink), `pkg/vm/darwin/kernel_args_test.go`.
+einen Symlink), `cmd/guest-init/protect_test.go` (Muster, Liste, Einträge samt Verzeichnissen entfernt,
+nur passende, Symlink als Elternelement und als Eintrag ohne Folgen, Datei und Whiteout statt
+Elternverzeichnis, Whiteouts, `opaque` an allen Eltern), Prüfung der Markierung und der Muster in
+`pkg/sandbox/upper_disk_test.go`, `pkg/vm/darwin/kernel_args_test.go`.
 
 ## Installation
 

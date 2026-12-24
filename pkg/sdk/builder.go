@@ -45,6 +45,13 @@ func (b *SandboxBuilder) WithRootfsUpper(path string) *SandboxBuilder {
 	return b
 }
 
+// WithRootfsProtect adds guest paths that are reset to the image on every
+// start of the persistent upper.
+func (b *SandboxBuilder) WithRootfsProtect(patterns ...string) *SandboxBuilder {
+	b.opts.RootfsProtect = append(b.opts.RootfsProtect, patterns...)
+	return b
+}
+
 // WithKernel selects the guest kernel to boot.
 // Supports empty (default), file:///absolute/path, or OCI image refs.
 func (b *SandboxBuilder) WithKernel(ref string) *SandboxBuilder {

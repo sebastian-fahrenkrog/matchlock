@@ -36,7 +36,8 @@ const (
 // runtimePayload is what PID 1 installs into a persistent upper.
 type runtimePayload struct {
 	GuestInit []byte
-	CACert    []byte // nil when the run has no interception
+	CACert    []byte   // nil when the run has no interception
+	Protect   []string // --rootfs-protect patterns, reset before the overlay mount
 }
 
 // readRuntimePayload reads the payload from the bootstrap root. It must run

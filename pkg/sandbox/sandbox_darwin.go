@@ -178,12 +178,18 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 	if config.Resources != nil && config.Resources.DiskSizeMB > 0 {
 		diskSizeMB = int64(config.Resources.DiskSizeMB)
 	}
+	if err := checkPersistentUpperConfig(config.RootfsUpper, config.RootfsProtect, DefaultGuestInitPath()); err != nil {
+		releaseSubnet()
+		stateMgr.Unregister(id)
+		return nil, err
+	}
 	upper, err = acquireUpperDisk(upperRootfsPath, config.RootfsUpper, diskSizeMB)
 	if err != nil {
 		releaseSubnet()
 		stateMgr.Unregister(id)
 		return nil, errx.Wrap(ErrCreateRootfs, err)
 	}
+	upper.protect = config.RootfsProtect
 	upperRootfsPath = upper.path
 	if !upper.persistent {
 		// Lifecycle reaping removes RootfsPath; a persistent upper is never

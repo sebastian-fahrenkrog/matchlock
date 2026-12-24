@@ -20,6 +20,7 @@ import (
 	"unsafe"
 
 	"github.com/jingkaihe/matchlock/internal/errx"
+	"github.com/jingkaihe/matchlock/internal/guestcap"
 	guestagent "github.com/jingkaihe/matchlock/internal/guestruntime/agent"
 	guestfused "github.com/jingkaihe/matchlock/internal/guestruntime/fused"
 	"golang.org/x/sys/unix"
@@ -90,6 +91,13 @@ type overlayBootConfig struct {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--capabilities" {
+		// Also keeps the markers in the binary, where the host looks for them.
+		for _, c := range guestcap.All {
+			fmt.Println(c)
+		}
+		return
+	}
 	switch runtimeRole() {
 	case "guest-agent":
 		guestagent.Run()
@@ -125,9 +133,17 @@ func runInit() {
 		if err != nil {
 			fatal(err)
 		}
+		payload.Protect, err = readProtectList(bootstrapProtectListPath)
+		if err != nil {
+			fatal(err)
+		}
 	}
 	if cfg.Overlay.Enabled {
-		if err := setupOverlayRoot(cfg.Overlay); err != nil {
+		var protect []string
+		if payload != nil {
+			protect = payload.Protect
+		}
+		if err := setupOverlayRoot(cfg.Overlay, protect); err != nil {
 			fatal(err)
 		}
 	}
@@ -354,7 +370,7 @@ func prepareBaseFilesystems() {
 	mountIgnore("cgroup2", "/sys/fs/cgroup", "cgroup2", 0, "")
 }
 
-func setupOverlayRoot(cfg overlayBootConfig) error {
+func setupOverlayRoot(cfg overlayBootConfig, protect []string) error {
 	if len(cfg.LowerDevices) == 0 || cfg.UpperDevice == "" {
 		return errx.With(ErrInvalidOverlayCfg, ": lowers=%v upper=%q", cfg.LowerDevices, cfg.UpperDevice)
 	}
@@ -400,6 +416,11 @@ func setupOverlayRoot(cfg overlayBootConfig) error {
 	}
 	if err := os.MkdirAll(workDir, 0755); err != nil {
 		return errx.With(ErrOverlaySetup, " mkdir workdir %s: %w", workDir, err)
+	}
+	// Persistent upper: reset protected paths in the raw layer, before the
+	// overlay sees it.
+	if err := resetProtectedPaths(overlayUpperDir, protect); err != nil {
+		return err
 	}
 
 	orderedLower := make([]string, 0, len(lowerDirs))

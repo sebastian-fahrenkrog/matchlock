@@ -42,8 +42,11 @@ type Config struct {
 	AllowSudo bool `json:"allow_sudo,omitempty"`
 	// RootfsUpper is a host path to a persistent overlay upper image. It is
 	// created on first use, reused afterwards and never deleted by matchlock.
-	RootfsUpper string        `json:"rootfs_upper,omitempty"`
-	Kernel      *KernelConfig `json:"kernel,omitempty"`
+	RootfsUpper string `json:"rootfs_upper,omitempty"`
+	// RootfsProtect lists guest paths reset to the image on every start of a
+	// persistent upper ("*" allowed at the end of the last element).
+	RootfsProtect []string      `json:"rootfs_protect,omitempty"`
+	Kernel        *KernelConfig `json:"kernel,omitempty"`
 	// LaunchEntrypoint starts image ENTRYPOINT/CMD in detached mode during create.
 	// This is used by SDK `launch` convenience helpers.
 	LaunchEntrypoint bool              `json:"launch_entrypoint,omitempty"`
@@ -556,6 +559,9 @@ func (c *Config) Merge(other *Config) *Config {
 	}
 	if other.RootfsUpper != "" {
 		result.RootfsUpper = other.RootfsUpper
+	}
+	if len(other.RootfsProtect) > 0 {
+		result.RootfsProtect = other.RootfsProtect
 	}
 	if other.Kernel != nil {
 		result.Kernel = other.Kernel

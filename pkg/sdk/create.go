@@ -95,6 +95,9 @@ func (c *Client) Create(opts CreateOptions) (string, error) {
 	if opts.RootfsUpper != "" {
 		params["rootfs_upper"] = opts.RootfsUpper
 	}
+	if len(opts.RootfsProtect) > 0 {
+		params["rootfs_protect"] = opts.RootfsProtect
+	}
 
 	if network := buildCreateNetworkParams(opts, wireNetwork); network != nil {
 		params["network"] = network

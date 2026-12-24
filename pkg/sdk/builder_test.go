@@ -50,6 +50,15 @@ func TestBuilderRootfsUpper(t *testing.T) {
 	require.Equal(t, "/var/lib/sandburg/p/upper.ext4", opts.RootfsUpper)
 }
 
+func TestBuilderRootfsProtect(t *testing.T) {
+	opts := New("alpine:latest").
+		WithRootfsProtect("/usr/local/bin/sandburg-*").
+		WithRootfsProtect("/etc/sudoers.d/agent").
+		Options()
+
+	require.Equal(t, []string{"/usr/local/bin/sandburg-*", "/etc/sudoers.d/agent"}, opts.RootfsProtect)
+}
+
 func TestBuilderAllowHost(t *testing.T) {
 	opts := New("alpine:latest").
 		AllowHost("api.openai.com").

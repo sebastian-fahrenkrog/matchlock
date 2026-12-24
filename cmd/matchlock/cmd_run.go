@@ -160,6 +160,7 @@ func init() {
 	runCmd.Flags().Bool("rm", true, "Remove sandbox after command exits (set --rm=false to keep running)")
 	runCmd.Flags().Bool("privileged", false, "Skip in-guest security restrictions (seccomp, cap drop, no_new_privs)")
 	runCmd.Flags().String("rootfs-upper", "", "Persistent overlay upper image (host path; created on first use, reused and never deleted; one VM at a time)")
+	runCmd.Flags().StringArray("rootfs-protect", nil, "Guest path reset to the image on every start of a persistent --rootfs-upper (repeatable; '*' at the end of the last element, e.g. /usr/local/bin/sandburg-*)")
 	runCmd.Flags().Bool("allow-sudo", false, "Let setuid binaries such as sudo work in the guest (skips only no_new_privs; seccomp and cap drop stay)")
 	runCmd.Flags().StringP("workdir", "w", "", "Working directory inside the sandbox (default: image WORKDIR, then configured workspace path)")
 	runCmd.Flags().StringP("user", "u", "", "Run as user (uid, uid:gid, or username; overrides image USER)")
@@ -206,6 +207,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 	privileged, _ := cmd.Flags().GetBool("privileged")
 	allowSudo, _ := cmd.Flags().GetBool("allow-sudo")
 	rootfsUpper, _ := cmd.Flags().GetString("rootfs-upper")
+	rootfsProtect, _ := cmd.Flags().GetStringArray("rootfs-protect")
 
 	// Resources
 	cpus, _ := cmd.Flags().GetFloat64("cpus")
@@ -440,11 +442,12 @@ func runRun(cmd *cobra.Command, args []string) error {
 	}
 
 	config := &api.Config{
-		Image:       imageName,
-		Privileged:  privileged,
-		AllowSudo:   allowSudo,
-		RootfsUpper: rootfsUpper,
-		Kernel:      &api.KernelConfig{Ref: kernelRef},
+		Image:         imageName,
+		Privileged:    privileged,
+		AllowSudo:     allowSudo,
+		RootfsUpper:   rootfsUpper,
+		RootfsProtect: rootfsProtect,
+		Kernel:        &api.KernelConfig{Ref: kernelRef},
 		Resources: &api.Resources{
 			CPUs:           cpus,
 			MemoryMB:       memory,

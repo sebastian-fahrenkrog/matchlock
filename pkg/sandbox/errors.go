@@ -34,6 +34,8 @@ var (
 	ErrRootfsUpperChanged    = errors.New("persistent rootfs upper was replaced while preparing")
 	ErrRootfsUpperEmpty      = errors.New("persistent rootfs upper exists but is empty")
 	ErrRootfsUpperHardLinked = errors.New("persistent rootfs upper has more than one hard link")
+	ErrRootfsProtect         = errors.New("invalid --rootfs-protect")
+	ErrGuestInitUnsupported  = errors.New("guest-init does not support the persistent rootfs upper")
 
 	// Sandbox lifecycle errors (shared between darwin and linux)
 	ErrRegisterState          = errors.New("register VM state")

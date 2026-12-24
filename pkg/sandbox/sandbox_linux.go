@@ -129,12 +129,18 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 	if config.Resources != nil && config.Resources.DiskSizeMB > 0 {
 		diskSizeMB = int64(config.Resources.DiskSizeMB)
 	}
+	if checkErr := checkPersistentUpperConfig(config.RootfsUpper, config.RootfsProtect, DefaultGuestInitPath()); checkErr != nil {
+		cleanupRootDisks()
+		stateMgr.Unregister(id)
+		return nil, checkErr
+	}
 	acquired, acquireErr := acquireUpperDisk(upperRootfsPath, config.RootfsUpper, diskSizeMB)
 	if acquireErr != nil {
 		cleanupRootDisks()
 		stateMgr.Unregister(id)
 		return nil, errx.Wrap(ErrCreateRootfs, acquireErr)
 	}
+	acquired.protect = config.RootfsProtect
 	upper = acquired
 	upperRootfsPath = upper.path
 	_ = lifecycleStore.SetResource(func(r *lifecycle.Resources) {
