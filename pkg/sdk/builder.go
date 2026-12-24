@@ -38,6 +38,13 @@ func (b *SandboxBuilder) WithAllowSudo() *SandboxBuilder {
 	return b
 }
 
+// WithRootfsUpper keeps the guest's root filesystem changes in a persistent
+// overlay upper image at the given host path across runs.
+func (b *SandboxBuilder) WithRootfsUpper(path string) *SandboxBuilder {
+	b.opts.RootfsUpper = path
+	return b
+}
+
 // WithKernel selects the guest kernel to boot.
 // Supports empty (default), file:///absolute/path, or OCI image refs.
 func (b *SandboxBuilder) WithKernel(ref string) *SandboxBuilder {

@@ -32,19 +32,37 @@ func createExt4Image(path string, sizeMB int64) error {
 		return errx.With(ErrCreateRootfs, ": close %s: %w", path, err)
 	}
 
+	if err := formatExt4Image(path); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	return nil
+}
+
+// formatExt4Image runs mke2fs on an existing, already sized image file.
+func formatExt4Image(path string) error {
 	mke2fsPath, err := exec.LookPath("mke2fs")
 	if err != nil {
 		mke2fsPath, err = exec.LookPath("mkfs.ext4")
 		if err != nil {
-			_ = os.Remove(path)
 			return errx.With(ErrCreateRootfs, ": mke2fs/mkfs.ext4 not found; install e2fsprogs")
 		}
 	}
 
 	cmd := exec.Command(mke2fsPath, "-t", "ext4", "-F", "-q", path)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		_ = os.Remove(path)
 		return errx.With(ErrCreateRootfs, ": mke2fs %s: %w: %s", path, err, out)
+	}
+	return nil
+}
+
+// removeFileFromRootfs deletes a file from an ext4 image; a missing file is
+// not an error (debugfs reports it and carries on).
+func removeFileFromRootfs(rootfsPath, guestPath string) error {
+	cmd := exec.Command("debugfs", "-w", rootfsPath)
+	cmd.Stdin = strings.NewReader(fmt.Sprintf("rm %s\n", guestPath))
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return errx.With(ErrDebugfs, " remove %s: %w: %s", guestPath, err, output)
 	}
 	return nil
 }

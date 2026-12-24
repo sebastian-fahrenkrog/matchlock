@@ -44,6 +44,12 @@ func TestBuilderAllowSudo(t *testing.T) {
 	require.False(t, opts.Privileged)
 }
 
+func TestBuilderRootfsUpper(t *testing.T) {
+	opts := New("alpine:latest").WithRootfsUpper("/var/lib/sandburg/p/upper.ext4").Options()
+
+	require.Equal(t, "/var/lib/sandburg/p/upper.ext4", opts.RootfsUpper)
+}
+
 func TestBuilderAllowHost(t *testing.T) {
 	opts := New("alpine:latest").
 		AllowHost("api.openai.com").

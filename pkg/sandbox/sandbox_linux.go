@@ -50,8 +50,8 @@ type Sandbox struct {
 	subnetInfo       *state.SubnetInfo
 	subnetAlloc      *state.SubnetAllocator
 	workspace        string
-	rootfsPath       string // Writable overlay upper disk
-	bootstrapPath    string // Bootstrap root disk (vda)
+	upper            *upperDisk // Writable overlay upper disk
+	bootstrapPath    string     // Bootstrap root disk (vda)
 	overlaySnapshots []string
 	lifecycle        *lifecycle.Store
 }
@@ -107,9 +107,11 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 
 	bootstrapRootfsPath := stateMgr.Dir(id) + "/bootstrap.ext4"
 	upperRootfsPath := stateMgr.Dir(id) + "/upper.ext4"
+	var upper *upperDisk
 	cleanupRootDisks := func() {
 		_ = os.Remove(bootstrapRootfsPath)
-		_ = os.Remove(upperRootfsPath)
+		// Removes the ephemeral upper; a persistent one is only unlocked.
+		_ = upper.release()
 	}
 	defer func() {
 		if retErr != nil {
@@ -127,18 +129,20 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 	if config.Resources != nil && config.Resources.DiskSizeMB > 0 {
 		diskSizeMB = int64(config.Resources.DiskSizeMB)
 	}
-	if err := createExt4Image(upperRootfsPath, diskSizeMB); err != nil {
+	acquired, acquireErr := acquireUpperDisk(upperRootfsPath, config.RootfsUpper, diskSizeMB)
+	if acquireErr != nil {
 		cleanupRootDisks()
 		stateMgr.Unregister(id)
-		return nil, errx.Wrap(ErrCreateRootfs, err)
+		return nil, errx.Wrap(ErrCreateRootfs, acquireErr)
 	}
-	if err := prepareOverlayUpperRootfs(upperRootfsPath); err != nil {
-		cleanupRootDisks()
-		stateMgr.Unregister(id)
-		return nil, errx.Wrap(ErrPrepareRootfs, err)
-	}
+	upper = acquired
+	upperRootfsPath = upper.path
 	_ = lifecycleStore.SetResource(func(r *lifecycle.Resources) {
-		r.RootfsPath = upperRootfsPath
+		// Lifecycle reaping removes RootfsPath; a persistent upper is never
+		// recorded there, so no reaper (old binaries included) deletes it.
+		if !upper.persistent {
+			r.RootfsPath = upperRootfsPath
+		}
 		r.VsockPath = stateMgr.Dir(id) + "/vsock.sock"
 	})
 
@@ -165,6 +169,7 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 	// Create CAPool early and inject cert into writable upper before VM creation
 	needsProxy := !noNetwork && config.Network != nil && (config.Network.Intercept || config.Network.Interception != nil || len(config.Network.AllowedHosts) > 0 || len(config.Network.Secrets) > 0 || len(config.Network.UpstreamProxies) > 0 || len(config.Network.AllowRequests) > 0)
 	var caPool *sandboxnet.CAPool
+	var caCertPEM []byte
 	if needsProxy {
 		var err error
 		caPool, err = sandboxnet.NewCAPool()
@@ -173,11 +178,14 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 			stateMgr.Unregister(id)
 			return nil, errx.Wrap(ErrCreateCAPool, err)
 		}
-		if err := injectConfigFileIntoRootfs(upperRootfsPath, "/upper/etc/ssl/certs/matchlock-ca.crt", caPool.CACertPEM()); err != nil {
-			cleanupRootDisks()
-			stateMgr.Unregister(id)
-			return nil, errx.Wrap(ErrInjectCACert, err)
-		}
+		caCertPEM = caPool.CACertPEM()
+	}
+	// Fresh guest-init binaries and CA cert into the writable upper on every
+	// start, persistent or not, so the guest cannot keep a modified init or CA.
+	if err := upper.refreshRuntimeFiles(caCertPEM); err != nil {
+		cleanupRootDisks()
+		stateMgr.Unregister(id)
+		return nil, err
 	}
 
 	var (
@@ -281,6 +289,11 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 		NoNetwork:           noNetwork,
 	}
 
+	if err := upper.verify(); err != nil {
+		cleanupRootDisks()
+		stateMgr.Unregister(id)
+		return nil, err
+	}
 	machine, err := backend.Create(ctx, vmConfig)
 	if err != nil {
 		cleanupRootDisks()
@@ -471,7 +484,7 @@ func New(ctx context.Context, config *api.Config, opts *Options) (sb *Sandbox, r
 		subnetInfo:       subnetInfo,
 		subnetAlloc:      subnetAlloc,
 		workspace:        workspace,
-		rootfsPath:       upperRootfsPath,
+		upper:            upper,
 		bootstrapPath:    bootstrapRootfsPath,
 		overlaySnapshots: overlaySnapshots,
 		lifecycle:        lifecycleStore,
@@ -732,7 +745,9 @@ func (s *Sandbox) Close(ctx context.Context) error {
 	markCleanup("overlay_snapshot_remove", overlayCleanupErr)
 
 	// Remove writable upper disk
-	if err := os.Remove(s.rootfsPath); err != nil && !os.IsNotExist(err) {
+	// Ephemeral upper is removed; a persistent one (--rootfs-upper) is only
+	// unlocked, after the machine has stopped using it.
+	if err := s.upper.release(); err != nil {
 		errs = append(errs, errx.Wrap(ErrRemoveRootfs, err))
 		markCleanup("rootfs_remove", err)
 	} else {

@@ -18,6 +18,9 @@ type CreateOptions struct {
 	// AllowSudo skips only no_new_privs so sudo and other setuid binaries
 	// work; capability drops and seccomp stay in place.
 	AllowSudo bool
+	// RootfsUpper is a host path to a persistent overlay upper image: created
+	// on first use, reused afterwards, never deleted, one VM at a time.
+	RootfsUpper string
 	// CPUs is the number of vCPUs
 	CPUs float64
 	// MemoryMB is the memory in megabytes

@@ -314,6 +314,31 @@ func TestCreateSendsAllowSudo(t *testing.T) {
 	assert.False(t, hasAllowSudo, "allow_sudo is omitted unless requested")
 }
 
+func TestCreateSendsRootfsUpper(t *testing.T) {
+	var captured map[string]interface{}
+
+	client, cleanup := newScriptedClient(t, func(req request) response {
+		if req.Method == "create" {
+			if params, ok := req.Params.(map[string]interface{}); ok {
+				captured = params
+			}
+			return response{JSONRPC: "2.0", Result: json.RawMessage(`{"id":"vm-upper"}`), ID: &req.ID}
+		}
+		return response{JSONRPC: "2.0", Error: &rpcError{Code: ErrCodeMethodNotFound, Message: "Method not found"}, ID: &req.ID}
+	})
+	defer cleanup()
+
+	_, err := client.Create(CreateOptions{Image: "alpine:latest", RootfsUpper: "/tmp/upper.ext4"})
+	require.NoError(t, err)
+	assert.Equal(t, "/tmp/upper.ext4", captured["rootfs_upper"])
+
+	captured = nil
+	_, err = client.Create(CreateOptions{Image: "alpine:latest"})
+	require.NoError(t, err)
+	_, has := captured["rootfs_upper"]
+	assert.False(t, has, "rootfs_upper is omitted unless requested")
+}
+
 func TestCreateSendsMountOwner(t *testing.T) {
 	var capturedMount map[string]interface{}
 

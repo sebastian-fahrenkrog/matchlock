@@ -39,8 +39,11 @@ type Config struct {
 	Privileged bool   `json:"privileged,omitempty"`
 	// AllowSudo skips only no_new_privs in the guest so setuid binaries such
 	// as sudo work. Capability drops and seccomp stay (see FORK.md, patch 18).
-	AllowSudo bool          `json:"allow_sudo,omitempty"`
-	Kernel    *KernelConfig `json:"kernel,omitempty"`
+	AllowSudo bool `json:"allow_sudo,omitempty"`
+	// RootfsUpper is a host path to a persistent overlay upper image. It is
+	// created on first use, reused afterwards and never deleted by matchlock.
+	RootfsUpper string        `json:"rootfs_upper,omitempty"`
+	Kernel      *KernelConfig `json:"kernel,omitempty"`
 	// LaunchEntrypoint starts image ENTRYPOINT/CMD in detached mode during create.
 	// This is used by SDK `launch` convenience helpers.
 	LaunchEntrypoint bool              `json:"launch_entrypoint,omitempty"`
@@ -550,6 +553,9 @@ func (c *Config) Merge(other *Config) *Config {
 	}
 	if other.AllowSudo {
 		result.AllowSudo = true
+	}
+	if other.RootfsUpper != "" {
+		result.RootfsUpper = other.RootfsUpper
 	}
 	if other.Kernel != nil {
 		result.Kernel = other.Kernel

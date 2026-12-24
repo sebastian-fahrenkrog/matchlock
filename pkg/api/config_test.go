@@ -378,3 +378,13 @@ func TestConfigAllowSudoJSON(t *testing.T) {
 	assert.True(t, cfg.AllowSudo)
 	assert.False(t, cfg.Privileged)
 }
+
+func TestConfigRootfsUpper(t *testing.T) {
+	var cfg Config
+	require.NoError(t, json.Unmarshal([]byte(`{"rootfs_upper": "/srv/p/upper.ext4"}`), &cfg))
+	assert.Equal(t, "/srv/p/upper.ext4", cfg.RootfsUpper)
+
+	merged := DefaultConfig().Merge(&cfg)
+	assert.Equal(t, "/srv/p/upper.ext4", merged.RootfsUpper)
+	assert.Empty(t, DefaultConfig().Merge(&Config{}).RootfsUpper)
+}

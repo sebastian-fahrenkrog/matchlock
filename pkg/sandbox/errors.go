@@ -26,6 +26,14 @@ var (
 	ErrTruncate     = errors.New("truncate rootfs")
 	ErrResize2fs    = errors.New("resize2fs")
 
+	// Persistent overlay upper (--rootfs-upper) errors
+	ErrRootfsUpperOpen       = errors.New("open persistent rootfs upper")
+	ErrRootfsUpperSymlink    = errors.New("persistent rootfs upper is a symlink")
+	ErrRootfsUpperNotRegular = errors.New("persistent rootfs upper is not a regular file")
+	ErrRootfsUpperInUse      = errors.New("persistent rootfs upper is in use by another VM")
+	ErrRootfsUpperChanged    = errors.New("persistent rootfs upper was replaced while preparing")
+	ErrRootfsUpperTampered   = errors.New("persistent rootfs upper runtime file could not be refreshed")
+
 	// Sandbox lifecycle errors (shared between darwin and linux)
 	ErrRegisterState          = errors.New("register VM state")
 	ErrAllocateSubnet         = errors.New("allocate subnet")

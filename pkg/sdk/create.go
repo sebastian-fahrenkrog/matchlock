@@ -92,6 +92,9 @@ func (c *Client) Create(opts CreateOptions) (string, error) {
 	if opts.AllowSudo {
 		params["allow_sudo"] = true
 	}
+	if opts.RootfsUpper != "" {
+		params["rootfs_upper"] = opts.RootfsUpper
+	}
 
 	if network := buildCreateNetworkParams(opts, wireNetwork); network != nil {
 		params["network"] = network
