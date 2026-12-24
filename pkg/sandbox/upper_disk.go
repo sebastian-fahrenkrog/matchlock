@@ -32,8 +32,11 @@ const bootstrapProtectGuestPath = "/matchlock/protect"
 // Without a persistent path it is a fresh image in the VM's state directory
 // that is removed again on release. With a persistent path (--rootfs-upper)
 // the image survives the VM: release never deletes it, and an exclusive flock
-// on an open handle keeps a second VM from attaching the same image while
-// this one runs.
+// on the sibling file "<image>.lock" keeps a second VM from attaching the same
+// image while this one runs. The image itself is neither locked nor kept
+// open: Virtualization.framework takes its own exclusive lock when it attaches
+// a writable disk image and refuses the attachment ("The storage device
+// attachment is invalid") while another open file description holds one.
 //
 // The host never reads or writes the filesystem inside a persistent image:
 // the guest may have crafted it, and parsing it (debugfs, e2fsck, mount)
@@ -49,7 +52,7 @@ type upperDisk struct {
 	protect []string
 
 	mu   sync.Mutex
-	lock *os.File // persistent only: the flock'ed handle
+	lock *os.File // persistent only: the flock'ed "<image>.lock"
 	dev  uint64
 	ino  uint64
 }
@@ -75,11 +78,20 @@ func openPersistentUpper(path string, sizeMB int64) (*upperDisk, error) {
 		return nil, errx.With(ErrRootfsUpperOpen, " %s: %w", path, err)
 	}
 
-	f, created, err := openNoFollow(absPath)
+	lock, err := lockUpperImage(absPath)
 	if err != nil {
 		return nil, err
 	}
-	u := &upperDisk{path: absPath, persistent: true, lock: f}
+	u := &upperDisk{path: absPath, persistent: true, lock: lock}
+
+	f, created, err := openNoFollow(absPath)
+	if err != nil {
+		_ = u.release()
+		return nil, err
+	}
+	// The image handle only serves the checks and the first format; it is
+	// closed before the hypervisor opens the image by path.
+	defer f.Close()
 	fail := func(err error) (*upperDisk, error) {
 		_ = u.release()
 		if created {
@@ -97,14 +109,6 @@ func openPersistentUpper(path string, sizeMB int64) (*upperDisk, error) {
 	}
 	if err := checkSingleLink(absPath, info); err != nil {
 		return fail(err)
-	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			// Never remove a file another VM holds, even if this call created it.
-			created = false
-			return fail(errx.With(ErrRootfsUpperInUse, ": %s", absPath))
-		}
-		return fail(errx.With(ErrRootfsUpperOpen, " flock %s: %w", absPath, err))
 	}
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		u.dev, u.ino = uint64(st.Dev), uint64(st.Ino) //nolint:unconvert // Dev is int32 on darwin
@@ -128,6 +132,42 @@ func openPersistentUpper(path string, sizeMB int64) (*upperDisk, error) {
 		return fail(err)
 	}
 	return u, nil
+}
+
+// upperLockSuffix names the lock file next to a persistent upper image.
+const upperLockSuffix = ".lock"
+
+// lockUpperImage takes the exclusive, non-blocking flock on "<image>.lock",
+// created with mode 0600 when missing. The lock file must be a regular file
+// with a single link and is never followed through a symlink; it stays on
+// disk after release, so a waiting second VM never locks a removed inode.
+func lockUpperImage(imagePath string) (*os.File, error) {
+	lockPath := imagePath + upperLockSuffix
+	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	if err != nil {
+		return nil, classifyOpenError(lockPath, err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, errx.With(ErrRootfsUpperOpen, " %s: %w", lockPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, errx.With(ErrRootfsUpperNotRegular, ": %s (%s)", lockPath, info.Mode().Type())
+	}
+	if err := checkSingleLink(lockPath, info); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, errx.With(ErrRootfsUpperInUse, ": %s", imagePath)
+		}
+		return nil, errx.With(ErrRootfsUpperOpen, " flock %s: %w", lockPath, err)
+	}
+	return f, nil
 }
 
 // openNoFollow opens path read-write without following a symlink in its last
@@ -159,8 +199,8 @@ func classifyOpenError(path string, err error) error {
 	return errx.With(ErrRootfsUpperOpen, " %s: %w", path, err)
 }
 
-// verify checks that the path still names the regular file this disk holds
-// locked, with no second hard link, so the hypervisor, which opens it by
+// verify checks that the path still names the regular file checked when the
+// lock was taken, with no second hard link, so the hypervisor, which opens it by
 // path, sees the same inode and no other name reaches it. A no-op for the
 // ephemeral image.
 func (u *upperDisk) verify() error {

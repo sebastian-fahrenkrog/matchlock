@@ -818,8 +818,10 @@ gebaut. Deshalb liest und schreibt der Host das Dateisystem darin nie: kein `deb
 - Geöffnet wird mit `O_NOFOLLOW`: ein Symlink (auch ein hängender) wird abgelehnt, ebenso alles, was
   keine reguläre Datei ist (Verzeichnis, FIFO, Gerät), und eine Datei mit mehr als einem Hardlink
   (`st_nlink != 1`), denn ein zweiter Name könnte in einem Ordner liegen, den die VM als Mount sieht.
-- Für die Laufzeit der VM hält matchlock ein exklusives `flock` auf der geöffneten Datei. Ein zweiter
-  Start mit demselben Pfad scheitert sofort mit `persistent rootfs upper is in use by another VM: <pfad>`.
+- Für die Laufzeit der VM hält matchlock ein exklusives `flock` auf `<image>.lock` daneben (O_NOFOLLOW,
+  0600, genau ein Link), nicht auf dem Image selbst: Virtualization.framework lehnt ein gesperrtes Image mit
+  „The storage device attachment is invalid“ ab. Das eigene fd des Image ist vor `backend.Create` zu. Ein
+  zweiter Start mit demselben Pfad scheitert sofort mit `persistent rootfs upper is in use by another VM: <pfad>`.
 - Nach dem Öffnen und unmittelbar vor `backend.Create` prüft matchlock, dass der Pfad noch dieselbe Datei
   (Gerät und Inode) ist, die es gesperrt hat, und dass sie weiter genau einen Hardlink hat.
 - Aufräumen und Lifecycle-Reaping löschen die Datei nie. Sie steht nicht in `Resources.RootfsPath`

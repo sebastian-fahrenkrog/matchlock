@@ -321,3 +321,61 @@ func TestUpperDiskPersistentRefreshWritesProtectList(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, out, "File not found", "the upper itself stays untouched")
 }
+
+// Virtualization.framework locks a writable disk image itself when it
+// attaches it and refuses the attachment while another open file description
+// holds a lock. matchlock therefore must neither lock nor keep the image open.
+func TestUpperDiskPersistentLeavesImageUnlockedForHypervisor(t *testing.T) {
+	requireE2fsprogs(t)
+	persistent := filepath.Join(t.TempDir(), "upper.ext4")
+
+	u, err := acquireUpperDisk("", persistent, 16)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = u.release() })
+
+	hv, err := os.OpenFile(persistent, os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer hv.Close()
+	require.NoError(t, syscall.Flock(int(hv.Fd()), syscall.LOCK_EX|syscall.LOCK_NB),
+		"the image must be lockable by the hypervisor while matchlock holds the VM")
+
+	lockPath := persistent + upperLockSuffix
+	info, err := os.Lstat(lockPath)
+	require.NoError(t, err)
+	assert.True(t, info.Mode().IsRegular())
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+
+	_, err = acquireUpperDisk("", persistent, 16)
+	require.ErrorIs(t, err, ErrRootfsUpperInUse, "the sibling lock still keeps a second VM out")
+
+	require.NoError(t, u.release())
+	assert.FileExists(t, lockPath, "the lock file stays, so no waiter locks a removed inode")
+}
+
+func TestUpperDiskPersistentLockFileChecks(t *testing.T) {
+	dir := t.TempDir()
+	persistent := filepath.Join(dir, "upper.ext4")
+	lockPath := persistent + upperLockSuffix
+	elsewhere := filepath.Join(dir, "elsewhere")
+	require.NoError(t, os.WriteFile(elsewhere, []byte("not touched"), 0o600))
+
+	require.NoError(t, os.Symlink(elsewhere, lockPath))
+	_, err := acquireUpperDisk("", persistent, 16)
+	require.ErrorIs(t, err, ErrRootfsUpperSymlink)
+	require.NoError(t, os.Remove(lockPath))
+
+	require.NoError(t, os.Link(elsewhere, lockPath))
+	_, err = acquireUpperDisk("", persistent, 16)
+	require.ErrorIs(t, err, ErrRootfsUpperHardLinked)
+	require.NoError(t, os.Remove(lockPath))
+
+	require.NoError(t, os.Mkdir(lockPath, 0o700))
+	_, err = acquireUpperDisk("", persistent, 16)
+	require.Error(t, err)
+	require.NoError(t, os.Remove(lockPath))
+
+	assert.NoFileExists(t, persistent, "no image is created when the lock is refused")
+	got, err := os.ReadFile(elsewhere)
+	require.NoError(t, err)
+	assert.Equal(t, "not touched", string(got))
+}
