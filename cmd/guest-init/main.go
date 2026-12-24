@@ -411,11 +411,8 @@ func setupOverlayRoot(cfg overlayBootConfig, protect []string) error {
 	if err := unix.Mount(upperDev, upperDir, "ext4", 0, ""); err != nil {
 		return errx.With(ErrOverlaySetup, " mount upper %s -> %s: %w", upperDev, upperDir, err)
 	}
-	if err := os.MkdirAll(overlayUpperDir, 0755); err != nil {
-		return errx.With(ErrOverlaySetup, " mkdir upperdir %s: %w", overlayUpperDir, err)
-	}
-	if err := os.MkdirAll(workDir, 0755); err != nil {
-		return errx.With(ErrOverlaySetup, " mkdir workdir %s: %w", workDir, err)
+	if err := ensureUpperDirsNoFollow(upperDir); err != nil {
+		return err
 	}
 	// Persistent upper: reset protected paths in the raw layer, before the
 	// overlay sees it.

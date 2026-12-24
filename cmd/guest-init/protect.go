@@ -18,7 +18,11 @@ import (
 // that hide the image's entry, and opaque or redirect markers on the parent
 // directories that hide or reroute the image's directory. A parent the guest
 // replaced with a non-directory (symlink, file, whiteout) is removed too,
-// because it hides everything below it.
+// because it hides everything below it. Before anything is removed, the
+// immutable and append-only inode flags are cleared on the entries and on
+// the parent chain (chattr +i would otherwise make the layer unbootable), and
+// every directory of the parent chain is reset to root:root, without group
+// and world write, without POSIX ACLs.
 //
 // This is in-guest hygiene for a guest that has root, not a boundary: the
 // guest can still reach the same effect through anything the protected
@@ -33,6 +37,18 @@ var overlayDirXattrs = []string{
 	"trusted.overlay.opaque",
 	"trusted.overlay.redirect",
 }
+
+// posixACLXattrs grant access beyond the mode bits.
+var posixACLXattrs = []string{
+	"system.posix_acl_access",
+	"system.posix_acl_default",
+}
+
+// Inode flags from linux/fs.h that forbid unlinking (x/sys/unix lacks them).
+const (
+	fsImmutableFl = 0x00000010 // FS_IMMUTABLE_FL
+	fsAppendFl    = 0x00000020 // FS_APPEND_FL
+)
 
 // readProtectList reads the pattern list; a missing file means none.
 func readProtectList(path string) ([]string, error) {
@@ -99,7 +115,7 @@ func resetProtectedPath(upperDir, pattern string) error {
 		return errx.With(ErrProtectPaths, " open %s: %w", upperDir, err)
 	}
 	defer func() { unix.Close(dirfd) }()
-	if err := clearOverlayDirXattrs(dirfd); err != nil {
+	if err := resetParentDir(dirfd); err != nil {
 		return errx.With(ErrProtectPaths, " %s: upper root: %w", pattern, err)
 	}
 
@@ -113,14 +129,14 @@ func resetProtectedPath(upperDir, pattern string) error {
 		case errors.Is(err, unix.ELOOP), errors.Is(err, unix.ENOTDIR):
 			// Symlink, file or whiteout instead of a directory hides the
 			// image's whole subtree; remove it and the image shows again.
-			if err := unix.Unlinkat(dirfd, comp, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+			if err := removeTreeNoFollow(dirfd, comp); err != nil {
 				return errx.With(ErrProtectPaths, " %s: remove %s: %w", pattern, comp, err)
 			}
 			return nil
 		default:
 			return errx.With(ErrProtectPaths, " %s: open %s: %w", pattern, comp, err)
 		}
-		if err := clearOverlayDirXattrs(next); err != nil {
+		if err := resetParentDir(next); err != nil {
 			unix.Close(next)
 			return errx.With(ErrProtectPaths, " %s: %s: %w", pattern, comp, err)
 		}
@@ -169,25 +185,45 @@ func matchEntries(dirfd int, last string) ([]string, error) {
 }
 
 // removeTreeNoFollow removes name below dirfd; a directory is emptied
-// recursively, never following a symlink.
+// recursively, never following a symlink. Immutable and append-only flags
+// are cleared first on regular files and directories; other types (symlinks,
+// whiteouts, device nodes) cannot be opened for that without side effects.
 func removeTreeNoFollow(dirfd int, name string) error {
-	err := unix.Unlinkat(dirfd, name, 0)
-	if err == nil || errors.Is(err, unix.ENOENT) {
-		return nil
-	}
-	if !errors.Is(err, unix.EISDIR) && !errors.Is(err, unix.EPERM) {
+	var st unix.Stat_t
+	if err := unix.Fstatat(dirfd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
 		return err
 	}
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFDIR:
+		return removeDirNoFollow(dirfd, name)
+	case unix.S_IFREG:
+		if err := clearFileFlags(dirfd, name); err != nil {
+			return err
+		}
+	}
+	if err := unix.Unlinkat(dirfd, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		return err
+	}
+	return nil
+}
+
+func removeDirNoFollow(dirfd int, name string) error {
 	child, err := openDirNoFollow(dirfd, name)
 	if err != nil {
 		return err
 	}
-	entries, err := readDirNames(child)
+	err = clearInodeFlags(child)
 	if err == nil {
+		var entries []string
+		entries, err = readDirNames(child)
 		for _, e := range entries {
-			if err = removeTreeNoFollow(child, e); err != nil {
+			if err != nil {
 				break
 			}
+			err = removeTreeNoFollow(child, e)
 		}
 	}
 	unix.Close(child)
@@ -195,6 +231,64 @@ func removeTreeNoFollow(dirfd int, name string) error {
 		return err
 	}
 	return unix.Unlinkat(dirfd, name, unix.AT_REMOVEDIR)
+}
+
+// clearFileFlags clears the flags of a regular file. O_NONBLOCK keeps a FIFO
+// swapped in after the stat from blocking; openat2 refuses symlinks.
+func clearFileFlags(dirfd int, name string) error {
+	fd, err := unix.Openat2(dirfd, name, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC,
+		Resolve: resolveBeneath,
+	})
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	return clearInodeFlags(fd)
+}
+
+// clearInodeFlags drops FS_IMMUTABLE_FL and FS_APPEND_FL. A filesystem
+// without inode flags has none to drop.
+func clearInodeFlags(fd int) error {
+	flags, err := unix.IoctlGetUint32(fd, unix.FS_IOC_GETFLAGS)
+	if errors.Is(err, unix.ENOTTY) || errors.Is(err, unix.EOPNOTSUPP) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if flags&(fsImmutableFl|fsAppendFl) == 0 {
+		return nil
+	}
+	return unix.IoctlSetPointerInt(fd, unix.FS_IOC_SETFLAGS, int(flags&^(fsImmutableFl|fsAppendFl)))
+}
+
+// resetParentDir prepares one directory of the parent chain: flags off,
+// overlay markers off, POSIX ACLs off, root:root, no group or world write.
+func resetParentDir(fd int) error {
+	if err := clearInodeFlags(fd); err != nil {
+		return err
+	}
+	if err := clearOverlayDirXattrs(fd); err != nil {
+		return err
+	}
+	if err := removeXattrsIfPresent(fd, posixACLXattrs); err != nil {
+		return err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if st.Uid != 0 || st.Gid != 0 {
+		if err := chownRoot(fd); err != nil {
+			return err
+		}
+	}
+	mode := st.Mode & 0o7777
+	if mode&0o022 == 0 {
+		return nil
+	}
+	return unix.Fchmod(fd, mode&^0o022)
 }
 
 func openDirNoFollow(dirfd int, name string) (int, error) {
@@ -224,8 +318,12 @@ func readDirNames(dirfd int) ([]string, error) {
 // first keeps an unprivileged caller (the tests) from failing on EPERM for an
 // attribute that is not there.
 func clearOverlayDirXattrs(fd int) error {
+	return removeXattrsIfPresent(fd, overlayDirXattrs)
+}
+
+func removeXattrsIfPresent(fd int, names []string) error {
 	buf := make([]byte, 256)
-	for _, name := range overlayDirXattrs {
+	for _, name := range names {
 		_, err := unix.Fgetxattr(fd, name, buf)
 		if errors.Is(err, unix.ENODATA) || errors.Is(err, unix.ENOTSUP) {
 			continue
@@ -236,6 +334,30 @@ func clearOverlayDirXattrs(fd int) error {
 		if err := unix.Fremovexattr(fd, name); err != nil && !errors.Is(err, unix.ENODATA) {
 			return err
 		}
+	}
+	return nil
+}
+
+// ensureUpperDirsNoFollow creates upper/ and work/ in the mounted upper
+// filesystem and checks that both are real directories. A persistent upper
+// comes back from the guest, which can put a symlink there; following it
+// would let the overlay write wherever it points. Nothing else runs yet, so
+// the overlay mount can use the checked paths.
+func ensureUpperDirsNoFollow(upperMount string) error {
+	rootfd, err := unix.Open(upperMount, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return errx.With(ErrOverlaySetup, " open %s: %w", upperMount, err)
+	}
+	defer unix.Close(rootfd)
+	for _, name := range []string{"upper", "work"} {
+		if err := unix.Mkdirat(rootfd, name, 0o755); err != nil && !errors.Is(err, unix.EEXIST) {
+			return errx.With(ErrOverlaySetup, " mkdir %s/%s: %w", upperMount, name, err)
+		}
+		fd, err := openDirNoFollow(rootfd, name)
+		if err != nil {
+			return errx.With(ErrOverlaySetup, " %s/%s is not a plain directory: %w", upperMount, name, err)
+		}
+		unix.Close(fd)
 	}
 	return nil
 }

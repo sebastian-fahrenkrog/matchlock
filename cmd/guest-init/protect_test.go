@@ -146,3 +146,148 @@ func TestResetProtectedPathsWhiteoutsAndOpaque(t *testing.T) {
 func TestCapabilityMarkersAreDeclared(t *testing.T) {
 	assert.Contains(t, guestcap.All, guestcap.PersistentUpper)
 }
+
+// setInodeFlags sets flags on path, or skips the test where the filesystem
+// or the missing CAP_LINUX_IMMUTABLE does not allow it.
+func setInodeFlags(t *testing.T, path string, flags uint32) {
+	t.Helper()
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	require.NoError(t, err)
+	defer unix.Close(fd)
+	cur, err := unix.IoctlGetUint32(fd, unix.FS_IOC_GETFLAGS)
+	if err == nil {
+		err = unix.IoctlSetPointerInt(fd, unix.FS_IOC_SETFLAGS, int(cur|flags))
+	}
+	if err != nil {
+		t.Skipf("cannot set inode flags on %s (needs CAP_LINUX_IMMUTABLE and fs support): %v", path, err)
+	}
+	t.Cleanup(func() {
+		if fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0); err == nil {
+			_ = clearInodeFlags(fd)
+			unix.Close(fd)
+		}
+	})
+}
+
+func TestResetProtectedPathsClearsImmutableAndAppendFlags(t *testing.T) {
+	upper := t.TempDir()
+	mkfile(t, upper, "usr/local/bin/sandburg-hook", "guest version")
+	mkfile(t, upper, "usr/local/bin/sandburg-dir/inner", "guest version")
+	mkfile(t, upper, "usr/local/bin/keep-me", "guest tool")
+
+	setInodeFlags(t, filepath.Join(upper, "usr/local/bin/sandburg-hook"), fsImmutableFl)
+	setInodeFlags(t, filepath.Join(upper, "usr/local/bin/sandburg-dir/inner"), fsImmutableFl)
+	setInodeFlags(t, filepath.Join(upper, "usr/local/bin/sandburg-dir"), fsAppendFl)
+	setInodeFlags(t, filepath.Join(upper, "usr/local/bin"), fsAppendFl)
+	setInodeFlags(t, filepath.Join(upper, "usr/local"), fsImmutableFl)
+
+	require.NoError(t, resetProtectedPaths(upper, []string{"/usr/local/bin/sandburg-*"}))
+
+	_, err := os.Lstat(filepath.Join(upper, "usr/local/bin/sandburg-hook"))
+	assert.True(t, errors.Is(err, os.ErrNotExist))
+	_, err = os.Lstat(filepath.Join(upper, "usr/local/bin/sandburg-dir"))
+	assert.True(t, errors.Is(err, os.ErrNotExist))
+	assert.FileExists(t, filepath.Join(upper, "usr/local/bin/keep-me"))
+	for _, dir := range []string{"usr/local", "usr/local/bin"} {
+		fd, err := unix.Open(filepath.Join(upper, dir), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		require.NoError(t, err)
+		flags, err := unix.IoctlGetUint32(fd, unix.FS_IOC_GETFLAGS)
+		unix.Close(fd)
+		require.NoError(t, err)
+		assert.Zero(t, flags&(fsImmutableFl|fsAppendFl), dir)
+	}
+}
+
+// posixACLWithNamedUser is a system.posix_acl_* value (version 2) that gives
+// uid 4242 rwx next to user::rwx, group::r-x, mask::rwx, other::r-x.
+func posixACLWithNamedUser() []byte {
+	entry := func(tag, perm uint16, id uint32) []byte {
+		return []byte{byte(tag), byte(tag >> 8), byte(perm), byte(perm >> 8), byte(id), byte(id >> 8), byte(id >> 16), byte(id >> 24)}
+	}
+	const undefined = 0xffffffff
+	acl := []byte{2, 0, 0, 0}
+	acl = append(acl, entry(0x01, 7, undefined)...) // ACL_USER_OBJ
+	acl = append(acl, entry(0x02, 7, 4242)...)      // ACL_USER
+	acl = append(acl, entry(0x04, 5, undefined)...) // ACL_GROUP_OBJ
+	acl = append(acl, entry(0x10, 7, undefined)...) // ACL_MASK
+	acl = append(acl, entry(0x20, 5, undefined)...) // ACL_OTHER
+	return acl
+}
+
+func TestResetProtectedPathsHardensParentChain(t *testing.T) {
+	upper := t.TempDir()
+	mkfile(t, upper, "etc/sudoers.d/agent", "guest version")
+	mkfile(t, upper, "etc/sudoers.d/other", "kept")
+	chain := []string{"", "etc", "etc/sudoers.d"}
+	for _, dir := range chain {
+		require.NoError(t, os.Chmod(filepath.Join(upper, dir), 0o777))
+	}
+	aclDir := filepath.Join(upper, "etc/sudoers.d")
+	aclSet := true
+	for _, name := range posixACLXattrs {
+		if err := unix.Setxattr(aclDir, name, posixACLWithNamedUser(), 0); err != nil {
+			t.Logf("no POSIX ACL support here (%v); ACL removal not exercised", err)
+			aclSet = false
+			break
+		}
+	}
+	root := os.Geteuid() == 0
+	if root {
+		for _, dir := range chain {
+			require.NoError(t, os.Lchown(filepath.Join(upper, dir), 4242, 4242))
+		}
+	}
+
+	require.NoError(t, resetProtectedPaths(upper, []string{"/etc/sudoers.d/agent"}))
+
+	assert.NoFileExists(t, filepath.Join(upper, "etc/sudoers.d/agent"))
+	assert.FileExists(t, filepath.Join(upper, "etc/sudoers.d/other"))
+	for _, dir := range chain {
+		var st unix.Stat_t
+		require.NoError(t, unix.Lstat(filepath.Join(upper, dir), &st))
+		assert.Equal(t, uint32(0o755), st.Mode&0o7777, "mode of %q", dir)
+		if root {
+			assert.Equal(t, uint32(0), st.Uid, "uid of %q", dir)
+			assert.Equal(t, uint32(0), st.Gid, "gid of %q", dir)
+		}
+	}
+	if aclSet {
+		for _, name := range posixACLXattrs {
+			_, err := unix.Getxattr(aclDir, name, make([]byte, 256))
+			assert.ErrorIs(t, err, unix.ENODATA, name)
+		}
+	}
+}
+
+func TestEnsureUpperDirsNoFollow(t *testing.T) {
+	mount := t.TempDir()
+	require.NoError(t, ensureUpperDirsNoFollow(mount))
+	assert.DirExists(t, filepath.Join(mount, "upper"))
+	assert.DirExists(t, filepath.Join(mount, "work"))
+	require.NoError(t, ensureUpperDirsNoFollow(mount), "existing directories are fine")
+
+	for _, name := range []string{"upper", "work"} {
+		t.Run(name+" symlink", func(t *testing.T) {
+			mount := t.TempDir()
+			outside := t.TempDir()
+			require.NoError(t, os.Symlink(outside, filepath.Join(mount, name)))
+			err := ensureUpperDirsNoFollow(mount)
+			require.ErrorIs(t, err, ErrOverlaySetup)
+			entries, err := os.ReadDir(outside)
+			require.NoError(t, err)
+			assert.Empty(t, entries, "nothing created through the link")
+		})
+		t.Run(name+" file", func(t *testing.T) {
+			mount := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(mount, name), nil, 0o644))
+			require.ErrorIs(t, ensureUpperDirsNoFollow(mount), ErrOverlaySetup)
+		})
+	}
+
+	t.Run("mount point symlink", func(t *testing.T) {
+		base := t.TempDir()
+		link := filepath.Join(base, "upperfs")
+		require.NoError(t, os.Symlink(t.TempDir(), link))
+		require.ErrorIs(t, ensureUpperDirsNoFollow(link), ErrOverlaySetup)
+	})
+}
